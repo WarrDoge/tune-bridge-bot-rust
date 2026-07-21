@@ -1,0 +1,49 @@
+[package]
+name = "tune-bridge-bot"
+version = "0.1.0"
+edition = "2021"
+description = "Telegram bot that converts music links between Spotify, YouTube Music, and Apple Music"
+
+[dependencies]
+# HTTP client
+reqwest = "0.11"
+
+# HTML parsing
+scraper = "0.18"
+
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+tokio-util = { version = "0.6", features = ["codec"] }  # Required by teloxide-core 0.4
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Telegram bot API (uses default features which include auto-send, dispatching2, ctrlc_handler, native-tls)
+teloxide = { version = "0.7", features = ["macros", "cache-me"] }
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# URL handling
+url = "2"
+
+# Fuzzy matching (Levenshtein distance)
+strsim = "0.10"
+
+# Caching
+moka = { version = "0.9", features = ["future"] }
+
+# Time handling
+chrono = "0.4"
+
+# Regex
+regex = "1"
+
+# Async trait
+async-trait = "0.1"
+
+# Fast random
+fastrand = "1"
