@@ -24,4 +24,4 @@ Go original at /workspace/rust-rewrite/src-go (as documented in REVIEW-FINDINGS.
    - SSRF fix: exact host matching in orchestrator.rs:56-57
 
 ## Boundary
-No live Telegram credentials — never claimed as tested. The bot compiles, lints clean, and passes 22 tests. A live run requires TELEGRAM_BOT_TOKEN env var and Telegram API access.
+No live Telegram credentials — never claimed as tested. The bot compiles, lints clean, and passes 27 tests. A live run requires TELEGRAM_BOT_TOKEN env var and Telegram API access.
