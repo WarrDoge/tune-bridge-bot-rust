@@ -27,7 +27,11 @@ impl Config {
         let telegram_token = std::env::var("TELEGRAM_BOT_TOKEN")
             .map_err(|_| "TELEGRAM_BOT_TOKEN environment variable is required".to_string())?;
 
-        Ok(Config {
+        if telegram_token.trim().is_empty() {
+            return Err("TELEGRAM_BOT_TOKEN must not be empty".to_string());
+        }
+
+        let config = Config {
             telegram_token,
             debug: env_bool("BOT_DEBUG", false),
             max_concurrent_fetches: 8,
@@ -43,7 +47,39 @@ impl Config {
             circuit_breaker_timeout: Duration::from_secs(60),
             text_mirror_url: "https://r.jina.ai/".to_string(),
             health_port: env_parse("HEALTH_PORT", 8080u16),
-        })
+        };
+
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Validate config values: range checks matching Go main.go:128-162 semantics.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_concurrent_fetches == 0 {
+            return Err("max_concurrent_fetches must be >= 1".to_string());
+        }
+        if self.max_concurrent_messages == 0 {
+            return Err("max_concurrent_messages must be >= 1".to_string());
+        }
+        if self.request_timeout < Duration::from_secs(1) {
+            return Err("request_timeout must be >= 1s".to_string());
+        }
+        if self.cache_ttl < Duration::from_secs(60) {
+            return Err("cache_ttl must be >= 60s".to_string());
+        }
+        if self.negative_cache_ttl < Duration::from_secs(10) {
+            return Err("negative_cache_ttl must be >= 10s".to_string());
+        }
+        if self.circuit_breaker_max_fails < 1 {
+            return Err("circuit_breaker_max_fails must be >= 1".to_string());
+        }
+        if self.circuit_breaker_timeout < Duration::from_secs(1) {
+            return Err("circuit_breaker_timeout must be >= 1s".to_string());
+        }
+        if self.fuzzy_match_threshold < 0.0 || self.fuzzy_match_threshold > 1.0 {
+            return Err("fuzzy_match_threshold must be in [0.0, 1.0]".to_string());
+        }
+        Ok(())
     }
 }
 
@@ -514,5 +550,89 @@ mod tests {
         let result = Config::from_env();
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("TELEGRAM_BOT_TOKEN"));
+    }
+
+    #[test]
+    fn test_config_empty_token_rejected() {
+        std::env::set_var("TELEGRAM_BOT_TOKEN", "");
+        let result = Config::from_env();
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("must not be empty"));
+    }
+
+    #[test]
+    fn test_config_validate_range_checks() {
+        // Default config passes validation
+        let cfg = Config {
+            telegram_token: "test".to_string(),
+            debug: false,
+            max_concurrent_fetches: 8,
+            max_concurrent_messages: 32,
+            request_timeout: Duration::from_secs(12),
+            retry_attempts: 2,
+            retry_min_delay: Duration::from_millis(150),
+            retry_max_delay: Duration::from_millis(350),
+            cache_ttl: Duration::from_secs(24 * 3600),
+            negative_cache_ttl: Duration::from_secs(5 * 60),
+            fuzzy_match_threshold: 0.7,
+            circuit_breaker_max_fails: 5,
+            circuit_breaker_timeout: Duration::from_secs(60),
+            text_mirror_url: "https://r.jina.ai/".to_string(),
+            health_port: 8080,
+        };
+        assert!(cfg.validate().is_ok());
+
+        // Zero max_concurrent_fetches
+        let bad = Config { max_concurrent_fetches: 0, ..cfg.clone() };
+        assert!(bad.validate().is_err());
+
+        // Too-short request_timeout
+        let bad = Config { request_timeout: Duration::from_millis(500), ..cfg.clone() };
+        assert!(bad.validate().is_err());
+
+        // Zero circuit_breaker_max_fails
+        let bad = Config { circuit_breaker_max_fails: 0, ..cfg.clone() };
+        assert!(bad.validate().is_err());
+
+        // Out-of-range fuzzy_match_threshold
+        let bad = Config { fuzzy_match_threshold: 1.5, ..cfg.clone() };
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn test_split_from_og_title_title_dash_artist_no_desc() {
+        // Standard "Title - Artist" with empty description
+        let (t, a) = split_from_og_title("Blinding Lights - The Weeknd", "");
+        assert_eq!(t, "Blinding Lights");
+        assert_eq!(a, "The Weeknd");
+    }
+
+    #[test]
+    fn test_split_from_og_title_desc_hint_reversal() {
+        // og:description hint identifies artist is on the left => reversal
+        // og:title = "The Weeknd — Blinding Lights" with description "The Weeknd · Song · 2019"
+        // The mid-dot split of desc gives "The Weeknd" as hint_artist, matching left => Artist — Title
+        let (t, a) = split_from_og_title(
+            "The Weeknd — Blinding Lights",
+            "The Weeknd · Song · 2019",
+        );
+        assert_eq!(t, "Blinding Lights");
+        assert_eq!(a, "The Weeknd");
+    }
+
+    #[test]
+    fn test_split_from_og_title_by_format() {
+        // "Title by Artist" format
+        let (t, a) = split_from_og_title("Blinding Lights by The Weeknd", "");
+        assert_eq!(t, "Blinding Lights");
+        assert_eq!(a, "The Weeknd");
+    }
+
+    #[test]
+    fn test_split_from_og_title_spotify_suffix() {
+        // Strip " | Spotify" suffix
+        let (t, a) = split_from_og_title("Blinding Lights — The Weeknd | Spotify", "");
+        assert_eq!(t, "Blinding Lights");
+        assert_eq!(a, "The Weeknd");
     }
 }

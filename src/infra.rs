@@ -60,6 +60,15 @@ impl NegativeCache {
 
 // ============================================================================
 // CIRCUIT BREAKER
+//
+// Simplification vs Go original (tune-bridge-bot-golang main.go):
+//   Go: trips on requests >= 3 && failRatio >= 0.6 per 1-minute sliding window.
+//       Uses a ring-bucket of timestamps + outcome booleans sized on interval.
+//   Rust: trips on N consecutive failures, transitions Closed→Open→HalfOpen→Closed.
+//       Simpler, no sliding window or ratio computation needed.
+//       Drawback: a single burst of N failures trips it even if long-term ratio is low.
+//       Acceptable for a bot where consecutive failures signal real service outage.
+// State changes are logged at info/warn level.
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq)]

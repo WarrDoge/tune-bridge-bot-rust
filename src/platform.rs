@@ -91,7 +91,24 @@ impl Spotify {
 
         // Layer 3: __NEXT_DATA__ extraction (Go gated only on artist)
         if let Ok(info) = self.extract_from_embed(url).await {
-            if !info.artist.is_empty() {
+            if info.artist.is_empty() {
+                // skip — no artist either
+            } else if info.title.is_empty() {
+                // Salvage: title collapsed (title==artist in __NEXT_DATA__);
+                // try og:description to recover title (Go main.go:1269-1283).
+                if let Ok(scraped) = self.fallback_scrape(url).await {
+                    if !scraped.title.is_empty() {
+                        return Ok(SongInfo {
+                            title: scraped.title,
+                            artist: info.artist,
+                            album: String::new(),
+                            platform: "Spotify".to_string(),
+                            original_url: url.to_string(),
+                        });
+                    }
+                }
+            } else {
+                // Both title and artist present
                 return Ok(info);
             }
         }
@@ -322,12 +339,14 @@ impl Spotify {
             .unwrap_or_default();
 
         // Go main.go:1269-1283: title==artist fallback trigger
+        // When __NEXT_DATA_ returns title==artist, it means both fields resolved to
+        // the artist name (no real title found). Blank title so the partial succeeds
+        // with just artist and downstream layers can salvage the real title from
+        // og:description via fallback_scrape.
         if !title.is_empty() && !artist.is_empty()
             && normalize_for_match(&title) == normalize_for_match(&artist)
         {
-            // title == artist likely means they're the same; keep artist, blank title
-            // (Go used this to trigger a salvage from og:description downstream)
-            artist = artist.clone();
+            title.clear();
         }
 
         if !title.is_empty() || !artist.is_empty() {
@@ -1354,7 +1373,7 @@ impl<T: Extractor + Searcher> Platform for T {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::infra::{NegativeCache, TokioSemaphore};
+    use crate::infra::{NegativeCache, TokioSemaphore, Cache, CircuitBreaker, CircuitState};
     use std::time::Duration;
 
     /// NegativeCache: write then skip — a set() followed by is_cached() returns true.
@@ -1392,5 +1411,43 @@ mod tests {
         // After release, third acquire succeeds
         let p3 = sem.acquire().await.unwrap();
         drop(p3);
+    }
+
+    /// Cache TTL: entries written expire after TTL elapses.
+    #[tokio::test]
+    async fn test_cache_ttl_expiry() {
+        let cache = Cache::new(Duration::from_millis(50));
+        cache.set("k", "v").await;
+        assert_eq!(cache.get("k").as_deref(), Some("v"));
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(cache.get("k"), None);
+    }
+
+    /// Circuit breaker transitions: Closed -> Open -> HalfOpen -> Closed.
+    #[tokio::test]
+    async fn test_circuit_breaker_transitions() {
+        let cb = CircuitBreaker::new("test", 3, Duration::from_millis(50));
+        assert_eq!(cb.state(), CircuitState::Closed);
+
+        // 3 failures -> Open
+        for _ in 0..3 {
+            let r: Result<(), String> = cb.execute(|| async { Err::<(), &str>("fail") }).await;
+            assert!(r.is_err());
+        }
+        assert_eq!(cb.state(), CircuitState::Open);
+
+        // Open rejects immediately
+        let r: Result<(), String> = cb.execute(|| async { Ok::<(), &str>(()) }).await;
+        assert!(r.is_err());
+        assert!(r.unwrap_err().contains("is open"));
+
+        // After timeout, transitions to HalfOpen
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // HalfOpen allows a probe; success -> Closed
+        let r: Result<(), String> = cb.execute(|| async { Ok::<(), &str>(()) }).await;
+        assert!(r.is_ok());
+        assert_eq!(cb.state(), CircuitState::Closed);
     }
 }
