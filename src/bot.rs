@@ -349,17 +349,26 @@ async fn send_links(
         Some(InlineKeyboardMarkup::new(rows))
     };
 
-    let mut msg = bot.send_message(chat_id, text)
+    let mut try_md = bot.send_message(chat_id, &text)
         .parse_mode(ParseMode::MarkdownV2)
         .disable_web_page_preview(true)
         .reply_to_message_id(reply_to_id);
-
-    if let Some(m) = markup {
-        msg = msg.reply_markup(m);
+    if let Some(ref m) = markup {
+        try_md = try_md.reply_markup(m.clone());
     }
 
-    if let Err(e) = msg.send().await {
-        warn!("Failed to send links: {}", e);
+    match try_md.send().await {
+        Ok(_) => {}
+        Err(e) => {
+            warn!("MarkdownV2 send_links failed, retrying as plain text: {}", e);
+            let mut plain = bot.send_message(chat_id, &text)
+                .disable_web_page_preview(true)
+                .reply_to_message_id(reply_to_id);
+            if let Some(m) = markup {
+                plain = plain.reply_markup(m);
+            }
+            plain.send().await?;
+        }
     }
 
     Ok(())
