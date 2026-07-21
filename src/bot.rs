@@ -130,8 +130,16 @@ async fn serve_health(port: u16) {
         };
 
         tokio::spawn(async move {
-            use tokio::io::AsyncWriteExt;
-            let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nOK";
+            use tokio::io::{AsyncWriteExt, AsyncReadExt};
+            // Read the request line to determine the path
+            let mut buf = [0u8; 1024];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let request = std::str::from_utf8(&buf[..n]).unwrap_or("");
+            let response: &[u8] = if request.starts_with("GET /ready") {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nREADY"
+            } else {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nOK"
+            };
             let _ = stream.write_all(response).await;
         });
     }
@@ -177,9 +185,19 @@ async fn send_chunked(
     if text.len() <= CHUNK_SIZE {
         return send_or_plain(bot, chat_id, text, reply_to_id).await;
     }
-    for chunk in text.as_bytes().chunks(CHUNK_SIZE) {
-        let chunk_str = std::str::from_utf8(chunk).unwrap_or("");
+    // Split at char boundaries, not byte-boundaries (fixes UTF-8 splitting bug).
+    let mut start = 0;
+    while start < text.len() {
+        let end = (start + CHUNK_SIZE).min(text.len());
+        // Walk backward from `end` to the nearest char boundary to avoid splitting a multi-byte char.
+        let split = text[..end].char_indices()
+            .map(|(i, _)| i)
+            .take_while(|&i| i <= end)
+            .last()
+            .unwrap_or(end);
+        let chunk_str = &text[start..split];
         send_or_plain(bot, chat_id, chunk_str, reply_to_id).await?;
+        start = split;
     }
     Ok(())
 }

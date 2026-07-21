@@ -57,7 +57,7 @@ impl Orchestrator {
         let host = parsed.host_str().unwrap_or("").to_lowercase();
 
         // Handle Spotify short links
-        if host == "spotify.link" || host.ends_with(".spotify.link") || host.contains("spotify.app.link") {
+        if host == "spotify.link" || host.ends_with(".spotify.link") || host == "spotify.app.link" || host.ends_with(".spotify.app.link") {
             let resolved = resolve_spotify_short_link(&url_str).await
                 .map_err(|e| format!("failed to resolve Spotify short link: {}", e))?;
             let info = self.spotify.extract_song_info(&resolved).await?;
