@@ -147,3 +147,53 @@ impl Orchestrator {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Orchestrator;
+
+    #[test]
+    fn test_to_youtube_music_url_youtube_dot_com() {
+        let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        assert_eq!(
+            Orchestrator::to_youtube_music_url(url),
+            "https://music.youtube.com/watch?v=dQw4w9WgXcQ".to_string()
+        );
+    }
+
+    #[test]
+    fn test_to_youtube_music_url_youtu_be() {
+        let url = "https://youtu.be/dQw4w9WgXcQ";
+        assert_eq!(
+            Orchestrator::to_youtube_music_url(url),
+            "https://music.youtube.com/watch?v=dQw4w9WgXcQ".to_string()
+        );
+    }
+
+    #[test]
+    fn test_to_youtube_music_url_already_music() {
+        let url = "https://music.youtube.com/watch?v=dQw4w9WgXcQ";
+        assert_eq!(
+            Orchestrator::to_youtube_music_url(url),
+            url.to_string()
+        );
+    }
+
+    #[test]
+    fn test_to_youtube_music_url_with_extra_params() {
+        let url = "https://youtu.be/dQw4w9WgXcQ?si=abc123&t=30";
+        assert_eq!(
+            Orchestrator::to_youtube_music_url(url),
+            "https://music.youtube.com/watch?v=dQw4w9WgXcQ".to_string()
+        );
+    }
+
+    #[test]
+    fn test_to_youtube_music_url_not_youtube() {
+        let url = "https://example.com/video";
+        assert_eq!(
+            Orchestrator::to_youtube_music_url(url),
+            url.to_string()
+        );
+    }
+}

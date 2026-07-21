@@ -639,19 +639,59 @@ impl Spotify {
 
     async fn search_ddg_page(&self, ddg_url: &str) -> Result<String, String> {
         let body = self.http.fetch_text(ddg_url).await?;
-        let doc = Html::parse_document(&body);
-        let sel = Selector::parse("a").unwrap();
 
-        for element in doc.select(&sel) {
-            if let Some(href) = element.value().attr("href") {
-                let resolved = resolve_ddg_link(href);
-                if let Some(track) = canonical_spotify_track(&resolved) {
+        // Collect resolved links from DDG HTML, then drop doc to release non-Send scraper::Html
+        let links: Vec<String> = {
+            let doc = Html::parse_document(&body);
+            let sel = Selector::parse("a").unwrap();
+            let mut l = Vec::new();
+            for element in doc.select(&sel) {
+                if let Some(href) = element.value().attr("href") {
+                    let resolved = resolve_ddg_link(href);
+                    if !resolved.is_empty() {
+                        l.push(resolved);
+                    }
+                }
+            }
+            l
+        };
+
+        for resolved in &links {
+            if let Some(track) = canonical_spotify_track(resolved) {
+                return Ok(track);
+            }
+            // Album→track fallback (Go main.go:1393-1402)
+            if RE_SPOTIFY_ALBUM.is_match(resolved) {
+                if let Ok(track) = self.try_album_to_track(resolved).await {
                     return Ok(track);
                 }
             }
         }
 
         Err("no Spotify track found in DDG results".to_string())
+    }
+
+    /// Fetch an album page and extract the first track URL (Go tryAlbumToTrack, main.go:1413-1453).
+    async fn try_album_to_track(&self, album_url: &str) -> Result<String, String> {
+        let body = self.http.fetch_text(album_url).await?;
+
+        // Look for spotify:track: URI
+        if let Some(caps) = RE_SPOTIFY_URI.captures(&body) {
+            return Ok(format!("https://open.spotify.com/track/{}", &caps[1]));
+        }
+
+        // Look for track links in HTML
+        let doc = Html::parse_document(&body);
+        let sel = Selector::parse("a").unwrap();
+        for element in doc.select(&sel) {
+            if let Some(href) = element.value().attr("href") {
+                if let Some(track) = canonical_spotify_track(href) {
+                    return Ok(track);
+                }
+            }
+        }
+
+        Err("no track found in album page".to_string())
     }
 }
 

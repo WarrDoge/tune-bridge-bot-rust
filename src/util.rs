@@ -163,8 +163,8 @@ pub(crate) static RE_CAMEL_CASE: LazyLock<Regex> =
 // Spotify patterns
 pub static RE_SPOTIFY_TRACK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:^|/)(?:intl-[a-z]{2}/)?track/([A-Za-z0-9]+)").unwrap());
-// RE_SPOTIFY_ALBUM removed: DDG album→track fallback was never wired
-// (REVIEW-FINDINGS #7). Re-add with the full fallback logic if needed.
+pub static RE_SPOTIFY_ALBUM: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:^|/)(?:intl-[a-z]{2}/)?album/([A-Za-z0-9]+)").unwrap());
 pub static RE_SPOTIFY_URI: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"spotify:track:([A-Za-z0-9]+)").unwrap());
 pub(crate) static RE_NEXT_DATA: LazyLock<Regex> =
