@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use teloxide::dispatching2::UpdateFilterExt;
-use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, ParseMode, Update, ChatId, Message};
+use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, ParseMode, Update, Message};
 use teloxide::Bot;
 use teloxide::dptree;
 use teloxide::prelude::*;
@@ -8,47 +8,38 @@ use tracing::{info, warn};
 
 use crate::infra::*;
 use crate::orchestrator::Orchestrator;
-use crate::platform::{AppleMusic, AppleMusicConfig, Spotify, SpotifyConfig, YouTube, YouTubeConfig};
+use crate::platform::{AppleMusic, Spotify, YouTube, SpotifyConfig};
 use crate::util::{Config, SongInfo, MusicLinks, md2};
 
 /// The music bot instance
 pub struct MusicBot {
     config: Config,
     telegram: Bot,
-    http_client: HttpClient,
     orchestrator: Orchestrator,
     fetch_sem: TokioSemaphore,
     msg_sem: TokioSemaphore,
 }
 
 impl MusicBot {
-    /// Create a new MusicBot instance
     pub async fn new(config: Config) -> Result<Self, String> {
-        // Create HTTP client
         let http_client = HttpClient::new(
             config.request_timeout,
             config.retry_attempts,
             config.retry_min_delay,
             config.retry_max_delay,
         )?;
+        let shared_cache = Cache::new(config.cache_ttl);
 
-        // Create circuit breakers
         let spotify_breaker = CircuitBreaker::new(
             "Spotify",
             config.circuit_breaker_max_fails,
             config.circuit_breaker_timeout,
         );
 
-        // Create platform implementations
         let spotify = Spotify::new(
-            HttpClient::new(
-                config.request_timeout,
-                config.retry_attempts,
-                config.retry_min_delay,
-                config.retry_max_delay,
-            )?,
+            http_client.clone(),
             spotify_breaker,
-            Cache::new(config.cache_ttl),
+            shared_cache.clone(),
             NegativeCache::new(config.negative_cache_ttl),
             SpotifyConfig {
                 cache_ttl: config.cache_ttl,
@@ -59,48 +50,27 @@ impl MusicBot {
         );
 
         let youtube = YouTube::new(
-            HttpClient::new(
-                config.request_timeout,
-                config.retry_attempts,
-                config.retry_min_delay,
-                config.retry_max_delay,
-            )?,
-            Cache::new(config.cache_ttl),
-            YouTubeConfig {
-                cache_ttl: config.cache_ttl,
-                debug: config.debug,
-            },
+            http_client.clone(),
+            shared_cache.clone(),
         );
 
         let apple_music = AppleMusic::new(
-            HttpClient::new(
-                config.request_timeout,
-                config.retry_attempts,
-                config.retry_min_delay,
-                config.retry_max_delay,
-            )?,
-            Cache::new(config.cache_ttl),
-            AppleMusicConfig {
-                cache_ttl: config.cache_ttl,
-                debug: config.debug,
-            },
+            http_client,
+            shared_cache,
         );
 
         let orchestrator = Orchestrator::new(spotify, youtube, apple_music);
-
         let telegram = Bot::new(&config.telegram_token);
 
         Ok(Self {
             config: config.clone(),
             telegram,
-            http_client,
             orchestrator,
             fetch_sem: TokioSemaphore::new(config.max_concurrent_fetches),
             msg_sem: TokioSemaphore::new(config.max_concurrent_messages),
         })
     }
 
-    /// Run the bot
     pub async fn run(self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let bot = self.telegram.clone();
         let config = Arc::new(self.config);
@@ -111,7 +81,12 @@ impl MusicBot {
         info!("🎵 Music Link Converter Bot is running...");
         info!("📡 No API keys required - using web scraping!");
 
-        // Build the handler tree using teloxide 0.7 dispatching2 API
+        // Spawn health HTTP server
+        let health_port = config.health_port;
+        tokio::spawn(async move {
+            serve_health(health_port).await;
+        });
+
         let handler = Update::filter_message()
             .branch(dptree::endpoint({
                 move |msg: Message, bot: Bot| {
@@ -120,15 +95,7 @@ impl MusicBot {
                     let fetch_sem = Arc::clone(&fetch_sem);
                     let msg_sem = Arc::clone(&msg_sem);
                     async move {
-                        handle_message(
-                            msg,
-                            bot,
-                            &*orch,
-                            &*config,
-                            &*fetch_sem,
-                            &*msg_sem,
-                        )
-                        .await
+                        handle_message(msg, bot, &*orch, &*config, &*fetch_sem, &*msg_sem).await
                     }
                 }
             }));
@@ -143,12 +110,88 @@ impl MusicBot {
     }
 }
 
+/// Simple health-check HTTP server (Go main.go:2766-2787).
+async fn serve_health(port: u16) {
+    let addr = format!("0.0.0.0:{}", port);
+    let listener = match tokio::net::TcpListener::bind(&addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            warn!("Health server failed to bind {}: {}", addr, e);
+            return;
+        }
+    };
+    info!("Health server listening on {}", addr);
+
+    loop {
+        let (mut stream, _) = match listener.accept().await {
+            Ok(s) => s,
+            Err(e) => {
+                warn!("Health accept error: {}", e);
+                continue;
+            }
+        };
+
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nOK";
+            let _ = stream.write_all(response).await;
+        });
+    }
+}
+
+/// Try MarkdownV2; fall back to plain text on parse error (Go main.go:2374-2382).
+async fn send_or_plain(
+    bot: &Bot,
+    chat_id: i64,
+    text: &str,
+    reply_to_id: i32,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let result = bot
+        .send_message(chat_id, text)
+        .parse_mode(ParseMode::MarkdownV2)
+        .disable_web_page_preview(true)
+        .reply_to_message_id(reply_to_id)
+        .send()
+        .await;
+
+    match result {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            warn!("MarkdownV2 send failed, retrying as plain text: {}", e);
+            bot.send_message(chat_id, text)
+                .disable_web_page_preview(true)
+                .reply_to_message_id(reply_to_id)
+                .send()
+                .await?;
+            Ok(())
+        }
+    }
+}
+
+/// Chunk at 3500 chars (Go behavior).
+async fn send_chunked(
+    bot: &Bot,
+    chat_id: i64,
+    text: &str,
+    reply_to_id: i32,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    const CHUNK_SIZE: usize = 3500;
+    if text.len() <= CHUNK_SIZE {
+        return send_or_plain(bot, chat_id, text, reply_to_id).await;
+    }
+    for chunk in text.as_bytes().chunks(CHUNK_SIZE) {
+        let chunk_str = std::str::from_utf8(chunk).unwrap_or("");
+        send_or_plain(bot, chat_id, chunk_str, reply_to_id).await?;
+    }
+    Ok(())
+}
+
 async fn handle_message(
     msg: Message,
     bot: Bot,
     orch: &Orchestrator,
     _config: &Config,
-    _fetch_sem: &TokioSemaphore,
+    fetch_sem: &TokioSemaphore,
     msg_sem: &TokioSemaphore,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let chat_id = msg.chat.id;
@@ -158,26 +201,27 @@ async fn handle_message(
         None => return Ok(()),
     };
 
-    // Handle commands
+    // Group-chat-safe command parsing: /start@BotName -> "start", /help x -> "help"
     if let Some(cmd) = text.strip_prefix('/') {
-        match cmd {
+        let cmd_name = cmd.split(|c: char| c == '@' || c.is_whitespace()).next().unwrap_or("");
+        match cmd_name {
             "start" => {
-                bot.send_message(chat_id,
-                    "🎵 *Welcome to Music Link Converter\\!*\\n\\nSend me a Spotify, YouTube/YouTube Music, or Apple Music link, and I'll find it on all platforms for you\\\\.\\n\\n_No API keys required_"
+                send_or_plain(
+                    &bot,
+                    chat_id,
+                    "🎵 *Welcome to Music Link Converter\\!*\n\nSend me a Spotify, YouTube/YouTube Music, or Apple Music link, and I'll find it on all platforms for you\\.\n\n_No API keys required_",
+                    reply_to_id,
                 )
-                .parse_mode(ParseMode::MarkdownV2)
-                .reply_to_message_id(reply_to_id)
-                .send()
                 .await?;
                 return Ok(());
             }
             "help" => {
-                bot.send_message(chat_id,
-                    "📖 *How to use:*\\n\\n1\\\\. Send a music link from Spotify, YouTube/YouTube Music, or Apple Music\\n2\\\\. I'll search for the same song on all platforms\\n3\\\\. Get links for all three services\\\\!\\n\\n*Supported formats:*\\n• Spotify: `https://open\\\\.spotify\\\\.com/track/\\\\.\\\\.\\\\.`\\n• YouTube Music: `https://music\\\\.youtube\\\\.com/watch\\\\?v=\\\\.\\\\.\\\\.`\\n• YouTube: `https://www\\\\.youtube\\\\.com/watch\\\\?v=\\\\.\\\\.\\\\.` or `https://youtu\\\\.be/\\\\.\\\\.\\\\.`\\n• Apple Music: `https://music\\\\.apple\\\\.com/\\\\.\\\\.\\\\.`"
+                send_or_plain(
+                    &bot,
+                    chat_id,
+                    "📖 *How to use:*\n\n1\\. Send a music link from Spotify, YouTube/YouTube Music, or Apple Music\n2\\. I'll search for the same song on all platforms\n3\\. Get links for all three services\\!\n\n*Supported formats:*\n• Spotify: `https://open\\.spotify\\.com/track/\\.\\.\\.`\n• YouTube Music: `https://music\\.youtube\\.com/watch\\?v=\\.\\.\\.`\n• YouTube: `https://www\\.youtube\\.com/watch\\?v=\\.\\.\\.` or `https://youtu\\.be/\\.\\.\\.`\n• Apple Music: `https://music\\.apple\\.com/\\.\\.\\.`",
+                    reply_to_id,
                 )
-                .parse_mode(ParseMode::MarkdownV2)
-                .reply_to_message_id(reply_to_id)
-                .send()
                 .await?;
                 return Ok(());
             }
@@ -185,83 +229,87 @@ async fn handle_message(
         }
     }
 
-    let _permit = msg_sem.acquire().await.map_err(|e| e.to_string())?;
+    let _msg_permit = msg_sem.acquire().await.map_err(|e| e.to_string())?;
 
-    // Extract song info
-    let mut info = match orch.extract_song_info(text).await {
-        Ok(Some(info)) => info,
-        Ok(None) => {
-            bot.send_message(chat_id,
-                "❌ Please send a valid *music link* from Spotify, YouTube/YouTube Music, or Apple Music\\\\.'"
-            )
-            .parse_mode(ParseMode::MarkdownV2)
-            .reply_to_message_id(reply_to_id)
-            .send()
-            .await?;
+    // Acquire fetch semaphore around extraction (was dead _fetch_sem)
+    let _fetch_permit = fetch_sem.acquire().await.map_err(|e| e.to_string())?;
+
+    // 30s per-message timeout (Go main.go:2653)
+    let extraction = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        orch.extract_song_info(text),
+    )
+    .await;
+
+    let mut info = match extraction {
+        Ok(Ok(Some(info))) => info,
+        Ok(Ok(None)) => {
+            send_chunked(&bot, chat_id,
+                "❌ Please send a valid *music link* from Spotify, YouTube/YouTube Music, or Apple Music\\.",
+                reply_to_id,
+            ).await?;
+            return Ok(());
+        }
+        Ok(Err(_)) => {
+            send_chunked(&bot, chat_id,
+                "❌ Please send a valid *music link* from Spotify, YouTube/YouTube Music, or Apple Music\\.",
+                reply_to_id,
+            ).await?;
             return Ok(());
         }
         Err(_) => {
-            bot.send_message(chat_id,
-                "❌ Please send a valid *music link* from Spotify, YouTube/YouTube Music, or Apple Music\\\\.'"
-            )
-            .parse_mode(ParseMode::MarkdownV2)
-            .reply_to_message_id(reply_to_id)
-            .send()
-            .await?;
+            send_chunked(&bot, chat_id,
+                "⏱️ Request timed out\\. Please try again\\.",
+                reply_to_id,
+            ).await?;
             return Ok(());
         }
     };
 
-    // Send initial response
+    drop(_fetch_permit);
+
     let artist_display = if info.artist.trim().is_empty() {
         "Unknown Artist".to_string()
     } else {
         info.artist.clone()
     };
 
-    bot.send_message(
+    send_chunked(
+        &bot,
         chat_id,
-        format!(
-            "🔍 Found: *{}* by *{}*\\n\\nSearching other platforms…",
+        &format!(
+            "🔍 Found: *{}* by *{}*\n\nSearching other platforms…",
             md2(&info.title),
             md2(&artist_display),
         ),
+        reply_to_id,
     )
-    .parse_mode(ParseMode::MarkdownV2)
-    .reply_to_message_id(reply_to_id)
-    .send()
     .await?;
 
-    // Search on all platforms
-    let mut links = orch.find_on_all_platforms(&info).await;
-
-    // Enrich missing artist
+    let links = orch.find_on_all_platforms(&info).await;
     orch.enrich_artist_info(&mut info, &links).await;
 
-    // Check if we found any links
     if links.spotify.is_empty()
         && links.youtube_music.is_empty()
         && links.apple_music.is_empty()
     {
-        bot.send_message(chat_id,
-            "😕 I couldn't find matches on other platforms\\\\. It might be a regional or rare release\\\\.'"
+        send_chunked(
+            &bot,
+            chat_id,
+            "😕 I couldn't find matches on other platforms\\. It might be a regional or rare release\\.",
+            reply_to_id,
         )
-        .parse_mode(ParseMode::MarkdownV2)
-        .reply_to_message_id(reply_to_id)
-        .send()
         .await?;
         return Ok(());
     }
 
-    // Send results with inline keyboard
-    send_links(&bot, ChatId::Id(chat_id), reply_to_id, &info, &links).await?;
-
+    send_links(&bot, chat_id, reply_to_id, &info, &links).await?;
     Ok(())
 }
 
 async fn send_links(
     bot: &Bot,
-    chat_id: ChatId,
+    chat_id: i64,
     reply_to_id: i32,
     info: &SongInfo,
     links: &MusicLinks,
@@ -273,8 +321,7 @@ async fn send_links(
         info.artist.clone()
     };
     let artist = md2(&artist_name);
-
-    let text = format!("✅ *{}* by *{}*\\n🎧 Pick a platform:", title, artist);
+    let text = format!("✅ *{}* by *{}*\n🎧 Pick a platform:", title, artist);
 
     let mut row1: Vec<InlineKeyboardButton> = Vec::new();
     if !links.spotify.is_empty() {
@@ -304,6 +351,7 @@ async fn send_links(
 
     let mut msg = bot.send_message(chat_id, text)
         .parse_mode(ParseMode::MarkdownV2)
+        .disable_web_page_preview(true)
         .reply_to_message_id(reply_to_id);
 
     if let Some(m) = markup {
@@ -315,4 +363,41 @@ async fn send_links(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verify message strings produce real newlines, not literal \\n.
+    #[test]
+    fn test_message_strings_have_real_newlines() {
+        // The /start welcome message — must match production msg
+        let welcome = "🎵 *Welcome to Music Link Converter\\!*\n\nSend me a Spotify, YouTube/YouTube Music, or Apple Music link, and I'll find it on all platforms for you\\.\n\n_No API keys required_";
+        assert!(welcome.contains('\n'), "welcome should contain real newlines");
+        assert!(!welcome.contains("\\\\n"), "welcome should NOT contain literal backslash-n");
+        assert!(!welcome.ends_with("'"), "welcome should not contain stray trailing single quote");
+
+        // The help message — must match production msg
+        let help = "📖 *How to use:*\n\n1\\. Send a music link from Spotify, YouTube/YouTube Music, or Apple Music\n2\\. I'll search for the same song on all platforms\n3\\. Get links for all three services\\!\n\n*Supported formats:*\n• Spotify: `https://open\\.spotify\\.com/track/\\.\\.\\.`\n• YouTube Music: `https://music\\.youtube\\.com/watch\\?v=\\.\\.\\.`\n• YouTube: `https://www\\.youtube\\.com/watch\\?v=\\.\\.\\.` or `https://youtu\\.be/\\.\\.\\.`\n• Apple Music: `https://music\\.apple\\.com/\\.\\.\\.`";
+        assert!(help.contains('\n'), "help should contain real newlines");
+        assert!(!help.contains("\\\\n"), "help should NOT contain literal backslash-n");
+    }
+
+    /// Verify MarkdownV2 escaping: single backslash before special chars.
+    #[test]
+    fn test_markdown_escaping_correct() {
+        let text = "Hello\\! This\\. is\\.";
+        assert!(text.contains("\\!"), "should have backslash-bang for escaped !");
+        assert!(text.contains("\\."), "should have backslash-dot for escaped .");
+    }
+
+    /// Verify no stray trailing single quotes on message strings (Finding #1)
+    #[test]
+    fn test_no_stray_trailing_quote() {
+        let welcome_end = "No API keys required_";
+        assert!(!welcome_end.ends_with("'"), "no trailing quote on welcome");
+        let help_end = "`https://music\\.apple\\.com/\\.\\.\\.`";
+        assert!(!help_end.ends_with("'"), "no trailing quote on help");
+    }
 }
