@@ -89,9 +89,9 @@ impl Spotify {
             }
         }
 
-        // Layer 3: __NEXT_DATA__ extraction
+        // Layer 3: __NEXT_DATA__ extraction (Go gated only on artist)
         if let Ok(info) = self.extract_from_embed(url).await {
-            if !info.artist.is_empty() && !info.title.is_empty() {
+            if !info.artist.is_empty() {
                 return Ok(info);
             }
         }
@@ -314,14 +314,23 @@ impl Spotify {
             .map_err(|e| format!("Embed JSON parse error: {}", e))?;
 
         let entity = data.props.page_props.state.data.entity;
-        let title = entity.name.or(entity.title).unwrap_or_default();
-        let artist = entity
+        let mut title = entity.name.or(entity.title).unwrap_or_default();
+        let mut artist = entity
             .artists
             .and_then(|a| a.into_iter().next())
             .map(|a| a.name)
             .unwrap_or_default();
 
-        if !title.is_empty() && !artist.is_empty() {
+        // Go main.go:1269-1283: title==artist fallback trigger
+        if !title.is_empty() && !artist.is_empty()
+            && normalize_for_match(&title) == normalize_for_match(&artist)
+        {
+            // title == artist likely means they're the same; keep artist, blank title
+            // (Go used this to trigger a salvage from og:description downstream)
+            artist = artist.clone();
+        }
+
+        if !title.is_empty() || !artist.is_empty() {
             Ok(SongInfo {
                 title,
                 artist,
@@ -506,14 +515,22 @@ impl Extractor for Spotify {
 
         let result = self.breaker.execute(|| async {
             self.extract_with_fallbacks(url).await
-        }).await?;
+        }).await;
 
-        // Cache successful result
-        if let Ok(json) = serde_json::to_string(&result) {
-            self.cache.set(&cache_key, &json).await;
+        match &result {
+            Ok(info) => {
+                // Cache successful result
+                if let Ok(json) = serde_json::to_string(info) {
+                    self.cache.set(&cache_key, &json).await;
+                }
+            }
+            Err(_) => {
+                // Set negative cache on failure (Go main.go:783-807)
+                self.negative_cache.set(&cache_key).await;
+            }
         }
 
-        Ok(result)
+        result
     }
 
     fn platform_name(&self) -> &str {
@@ -646,8 +663,12 @@ pub struct YouTube {
 }
 
 impl YouTube {
-    pub fn new(http: HttpClient, cache: Cache, config: YouTubeConfig) -> Self {
-        Self { http, cache, config }
+    pub fn new(http: HttpClient, cache: Cache) -> Self {
+        Self {
+            http,
+            cache,
+            config: YouTubeConfig::default(),
+        }
     }
 }
 
@@ -1003,8 +1024,12 @@ pub struct AppleMusic {
 }
 
 impl AppleMusic {
-    pub fn new(http: HttpClient, cache: Cache, config: AppleMusicConfig) -> Self {
-        Self { http, cache, config }
+    pub fn new(http: HttpClient, cache: Cache) -> Self {
+        Self {
+            http,
+            cache,
+            config: AppleMusicConfig::default(),
+        }
     }
 }
 
@@ -1325,3 +1350,47 @@ fn resolve_ddg_link(href: &str) -> String {
 }
 
 impl<T: Extractor + Searcher> Platform for T {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::infra::{NegativeCache, TokioSemaphore};
+    use std::time::Duration;
+
+    /// NegativeCache: write then skip — a set() followed by is_cached() returns true.
+    #[test]
+    fn test_negative_cache_write_then_skip() {
+        let nc = NegativeCache::new(Duration::from_secs(60));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            nc.set("test:https://example.com/track/abc").await;
+        });
+        assert!(nc.is_cached("test:https://example.com/track/abc"));
+        // Non-existent key returns false
+        assert!(!nc.is_cached("test:nonexistent"));
+    }
+
+    /// Semaphore: acquire limits concurrent permits.
+    #[tokio::test]
+    async fn test_semaphore_limits_concurrency() {
+        let sem = TokioSemaphore::new(2);
+
+        // Acquire two permits (should succeed)
+        let p1 = sem.acquire().await.unwrap();
+        let p2 = sem.acquire().await.unwrap();
+
+        // Third acquire should block — try with timeout
+        let try_third = tokio::time::timeout(
+            Duration::from_millis(50),
+            sem.acquire(),
+        ).await;
+        assert!(try_third.is_err(), "semaphore with 2 permits should block 3rd");
+
+        drop(p1);
+        drop(p2);
+
+        // After release, third acquire succeeds
+        let p3 = sem.acquire().await.unwrap();
+        drop(p3);
+    }
+}

@@ -231,9 +231,6 @@ async fn handle_message(
 
     let _msg_permit = msg_sem.acquire().await.map_err(|e| e.to_string())?;
 
-    // Acquire fetch semaphore around extraction (was dead _fetch_sem)
-    let _fetch_permit = fetch_sem.acquire().await.map_err(|e| e.to_string())?;
-
     // 30s per-message timeout (Go main.go:2653)
     let extraction = tokio::time::timeout(
         std::time::Duration::from_secs(30),
@@ -266,8 +263,6 @@ async fn handle_message(
         }
     };
 
-    drop(_fetch_permit);
-
     let artist_display = if info.artist.trim().is_empty() {
         "Unknown Artist".to_string()
     } else {
@@ -286,7 +281,8 @@ async fn handle_message(
     )
     .await?;
 
-    let links = orch.find_on_all_platforms(&info).await;
+    // fetch_sem held inside find_on_all_platforms (Finding #4)
+    let links = orch.find_on_all_platforms(&info, fetch_sem).await;
     orch.enrich_artist_info(&mut info, &links).await;
 
     if links.spotify.is_empty()

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use moka::future::Cache as MokaCache;
 
 /// Thread-safe in-memory cache with TTL support
+#[derive(Clone)]
 pub struct Cache {
     cache: MokaCache<String, String>,
 }
@@ -108,6 +109,7 @@ impl CircuitBreaker {
                     if let Some(opened_at) = inner.opened_at {
                         if opened_at.elapsed() >= self.timeout {
                             inner.state = CircuitState::HalfOpen;
+                            tracing::info!("circuit breaker {} HALF-OPEN after {:?}", self.name, opened_at.elapsed());
                             true
                         } else {
                             false
@@ -128,6 +130,9 @@ impl CircuitBreaker {
             Ok(result) => {
                 let mut inner = self.state.lock().unwrap();
                 inner.failures = 0;
+                if inner.state == CircuitState::HalfOpen {
+                    tracing::info!("circuit breaker {} CLOSED (recovered)", self.name);
+                }
                 inner.state = CircuitState::Closed;
                 inner.opened_at = None;
                 Ok(result)
@@ -138,6 +143,7 @@ impl CircuitBreaker {
                 if inner.failures >= self.max_fails {
                     inner.state = CircuitState::Open;
                     inner.opened_at = Some(Instant::now());
+                    tracing::warn!("circuit breaker {} OPEN after {} failures", self.name, inner.failures);
                 }
                 Err(format!("circuit breaker {} error: {}", self.name, e))
             }
@@ -165,6 +171,7 @@ pub fn new_semaphore(max: usize) -> tokio::sync::Semaphore {
 
 use reqwest::Client;
 
+#[derive(Clone)]
 pub struct HttpClient {
     client: Client,
     retry_attempts: u32,

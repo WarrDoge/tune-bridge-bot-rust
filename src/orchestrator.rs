@@ -1,5 +1,7 @@
+use crate::infra::TokioSemaphore;
 use crate::platform::{Platform};
 use crate::util::{first_url, resolve_spotify_short_link, SongInfo, MusicLinks};
+use url::Url;
 
 /// Coordinates search across multiple music platforms
 pub struct Orchestrator {
@@ -21,6 +23,27 @@ impl Orchestrator {
         }
     }
 
+    /// Convert youtube.com or youtu.be URL to music.youtube.com equivalent (Go ToYouTubeMusicURL).
+    fn to_youtube_music_url(url_str: &str) -> String {
+        if url_str.contains("music.youtube.com") {
+            return url_str.to_string();
+        }
+        // youtu.be - extract video ID
+        if let Some(id) = url_str.strip_prefix("https://youtu.be/")
+            .or_else(|| url_str.strip_prefix("http://youtu.be/"))
+        {
+            let id = id.split('?').next().unwrap_or(id).split('&').next().unwrap_or(id);
+            return format!("https://music.youtube.com/watch?v={}", id);
+        }
+        // youtube.com - extract or reuse v parameter
+        if let Some(pos) = url_str.find("?v=") {
+            let after = &url_str[pos + 3..];
+            let vid = after.split('&').next().unwrap_or(after);
+            return format!("https://music.youtube.com/watch?v={}", vid);
+        }
+        url_str.to_string()
+    }
+
     /// Extract song info from text containing a URL
     pub async fn extract_song_info(&self, text: &str) -> Result<Option<SongInfo>, String> {
         let text = text.trim();
@@ -29,29 +52,32 @@ impl Orchestrator {
             None => return Ok(None),
         };
 
-        let host = url_str.to_lowercase();
+        // Parse URL for exact host matching (SSRF protection: no substring routing)
+        let parsed = Url::parse(&url_str).map_err(|e| format!("invalid URL: {}", e))?;
+        let host = parsed.host_str().unwrap_or("").to_lowercase();
 
         // Handle Spotify short links
-        if host.contains("spotify.link") || host.contains("spotify.app.link") {
+        if host == "spotify.link" || host.ends_with(".spotify.link") || host.contains("spotify.app.link") {
             let resolved = resolve_spotify_short_link(&url_str).await
                 .map_err(|e| format!("failed to resolve Spotify short link: {}", e))?;
             let info = self.spotify.extract_song_info(&resolved).await?;
             return Ok(Some(info));
         }
 
-        if host.contains("open.spotify.com") {
+        if host == "open.spotify.com" {
             let info = self.spotify.extract_song_info(&url_str).await?;
             return Ok(Some(info));
         }
-        if host.contains("music.youtube.com") {
+        if host == "music.youtube.com" {
             let info = self.youtube.extract_song_info(&url_str).await?;
             return Ok(Some(info));
         }
-        if host.contains("youtube.com") || host.contains("youtu.be") {
-            let info = self.youtube.extract_song_info(&url_str).await?;
+        if host == "youtube.com" || host == "m.youtube.com" || host == "www.youtube.com" || host == "youtu.be" {
+            let music_url = Self::to_youtube_music_url(&url_str);
+            let info = self.youtube.extract_song_info(&music_url).await?;
             return Ok(Some(info));
         }
-        if host.contains("music.apple.com") || host.contains("itunes.apple.com") {
+        if host == "music.apple.com" || host == "itunes.apple.com" {
             let info = self.apple_music.extract_song_info(&url_str).await?;
             return Ok(Some(info));
         }
@@ -59,26 +85,35 @@ impl Orchestrator {
         Ok(None)
     }
 
-    /// Search for the song on all platforms concurrently
-    pub async fn find_on_all_platforms(&self, info: &SongInfo) -> MusicLinks {
-        let spotify_url = if info.platform == "Spotify" {
-            info.original_url.clone()
-        } else {
-            self.spotify.search(info).await.unwrap_or_default()
+    /// Search for the song on all platforms concurrently (held under fetch sem).
+    pub async fn find_on_all_platforms(&self, info: &SongInfo, fetch_sem: &TokioSemaphore) -> MusicLinks {
+        let _fetch_permit = match fetch_sem.acquire().await {
+            Ok(p) => p,
+            Err(_) => return MusicLinks::default(),
         };
-
-        let youtube_url = if info.platform == "YouTube Music" || info.platform == "YouTube" {
-            info.original_url.clone()
-        } else {
-            self.youtube.search(info).await.unwrap_or_default()
-        };
-
-        let apple_url = if info.platform == "Apple Music" {
-            info.original_url.clone()
-        } else {
-            self.apple_music.search(info).await.unwrap_or_default()
-        };
-
+        let (spotify_url, youtube_url, apple_url) = tokio::join!(
+            async {
+                if info.platform == "Spotify" {
+                    info.original_url.clone()
+                } else {
+                    self.spotify.search(info).await.unwrap_or_default()
+                }
+            },
+            async {
+                if info.platform == "YouTube Music" || info.platform == "YouTube" {
+                    info.original_url.clone()
+                } else {
+                    self.youtube.search(info).await.unwrap_or_default()
+                }
+            },
+            async {
+                if info.platform == "Apple Music" {
+                    info.original_url.clone()
+                } else {
+                    self.apple_music.search(info).await.unwrap_or_default()
+                }
+            },
+        );
         MusicLinks {
             spotify: spotify_url,
             youtube_music: youtube_url,
