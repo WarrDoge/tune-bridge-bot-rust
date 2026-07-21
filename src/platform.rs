@@ -12,6 +12,8 @@ use serde::Deserialize;
 #[async_trait]
 pub trait Extractor: Send + Sync {
     async fn extract_song_info(&self, url: &str) -> Result<SongInfo, String>;
+    /// KEEP: trait-required method; removing would break impl contract.
+    #[allow(dead_code)]
     fn platform_name(&self) -> &str;
 }
 
@@ -19,6 +21,8 @@ pub trait Extractor: Send + Sync {
 #[async_trait]
 pub trait Searcher: Send + Sync {
     async fn search(&self, info: &SongInfo) -> Result<String, String>;
+    /// KEEP: trait-required method; removing would break impl contract.
+    #[allow(dead_code)]
     fn platform_name(&self) -> &str;
 }
 
@@ -31,19 +35,13 @@ pub trait Platform: Extractor + Searcher {}
 // ============================================================================
 
 pub struct SpotifyConfig {
-    pub cache_ttl: std::time::Duration,
-    pub negative_cache_ttl: std::time::Duration,
     pub text_mirror_url: String,
-    pub debug: bool,
 }
 
 impl Default for SpotifyConfig {
     fn default() -> Self {
         Self {
-            cache_ttl: std::time::Duration::from_secs(24 * 3600),
-            negative_cache_ttl: std::time::Duration::from_secs(5 * 60),
             text_mirror_url: "https://r.jina.ai/".to_string(),
-            debug: false,
         }
     }
 }
@@ -140,7 +138,7 @@ impl Spotify {
     async fn try_oembed(&self, url: &str) -> Result<SongInfo, String> {
         let oembed_url = format!(
             "https://open.spotify.com/oembed?url={}",
-            urlencoding(&url)
+            urlencoding(url)
         );
         let resp = self.http.fetch_text(&oembed_url).await?;
 
@@ -185,9 +183,9 @@ impl Spotify {
                 let p1 = parts[1].trim();
                 if !artist.is_empty() && p0.to_lowercase() == artist.to_lowercase() {
                     title = p1.to_string();
-                } else if !artist.is_empty() && p1.to_lowercase() == artist.to_lowercase() {
-                    title = p0.to_string();
-                } else if !is_albumish(p0) && is_albumish(p1) {
+                } else if !is_albumish(p0) && is_albumish(p1)
+                    || !artist.is_empty() && p1.to_lowercase() == artist.to_lowercase()
+                {
                     title = p0.to_string();
                 } else if !is_albumish(p1) && is_albumish(p0) {
                     title = p1.to_string();
@@ -252,7 +250,7 @@ impl Spotify {
     async fn try_legacy_oembed(&self, url: &str) -> Result<SongInfo, String> {
         let legacy_url = format!(
             "https://embed.spotify.com/oembed/?url={}",
-            urlencoding(&url)
+            urlencoding(url)
         );
         let resp = self.http.fetch_text(&legacy_url).await?;
 
@@ -332,7 +330,7 @@ impl Spotify {
 
         let entity = data.props.page_props.state.data.entity;
         let mut title = entity.name.or(entity.title).unwrap_or_default();
-        let mut artist = entity
+        let artist = entity
             .artists
             .and_then(|a| a.into_iter().next())
             .map(|a| a.name)
@@ -661,24 +659,14 @@ impl Spotify {
 // YOUTUBE
 // ============================================================================
 
-pub struct YouTubeConfig {
-    pub cache_ttl: std::time::Duration,
-    pub debug: bool,
-}
-
-impl Default for YouTubeConfig {
-    fn default() -> Self {
-        Self {
-            cache_ttl: std::time::Duration::from_secs(24 * 3600),
-            debug: false,
-        }
-    }
-}
+// KEEP: future-extensible config structure.
+#[derive(Default)]
+#[allow(dead_code)]
+pub struct YouTubeConfig {}
 
 pub struct YouTube {
     http: HttpClient,
     cache: Cache,
-    config: YouTubeConfig,
 }
 
 impl YouTube {
@@ -686,7 +674,6 @@ impl YouTube {
         Self {
             http,
             cache,
-            config: YouTubeConfig::default(),
         }
     }
 }
@@ -1022,33 +1009,19 @@ fn score_youtube_candidate(c: &YouTubeCandidate, want_artist: &str, want_title: 
 // APPLE MUSIC
 // ============================================================================
 
-pub struct AppleMusicConfig {
-    pub cache_ttl: std::time::Duration,
-    pub debug: bool,
-}
-
-impl Default for AppleMusicConfig {
-    fn default() -> Self {
-        Self {
-            cache_ttl: std::time::Duration::from_secs(24 * 3600),
-            debug: false,
-        }
-    }
-}
+// KEEP: future-extensible config structure.
+#[derive(Default)]
+#[allow(dead_code)]
+pub struct AppleMusicConfig {}
 
 pub struct AppleMusic {
     http: HttpClient,
     cache: Cache,
-    config: AppleMusicConfig,
 }
 
 impl AppleMusic {
     pub fn new(http: HttpClient, cache: Cache) -> Self {
-        Self {
-            http,
-            cache,
-            config: AppleMusicConfig::default(),
-        }
+        Self { http, cache }
     }
 }
 
@@ -1261,12 +1234,9 @@ fn extract_artist_name_jsonld(by: &serde_json::Value) -> &str {
         serde_json::Value::String(s) => s,
         serde_json::Value::Object(m) => m.get("name").and_then(|n| n.as_str()).unwrap_or(""),
         serde_json::Value::Array(arr) => {
-            if let Some(first) = arr.first() {
-                if let serde_json::Value::Object(m) = first {
-                    m.get("name").and_then(|n| n.as_str()).unwrap_or("")
-                } else {
-                    ""
-                }
+            // ponytail: first-element-only check; full array iteration if multi-artist matters
+            if let Some(serde_json::Value::Object(m)) = arr.first() {
+                m.get("name").and_then(|n| n.as_str()).unwrap_or("")
             } else {
                 ""
             }
@@ -1332,12 +1302,6 @@ fn urlencoding(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
-fn urlencoding_char(c: char) -> String {
-    let mut s = String::new();
-    s.push(c);
-    urlencoding(&s)
-}
-
 pub fn canonical_spotify_track(u: &str) -> Option<String> {
     RE_SPOTIFY_TRACK.captures(u).map(|caps| {
         format!("https://open.spotify.com/track/{}", &caps[1])
@@ -1372,8 +1336,7 @@ impl<T: Extractor + Searcher> Platform for T {}
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::infra::{NegativeCache, TokioSemaphore, Cache, CircuitBreaker, CircuitState};
+    use crate::infra::{CircuitBreaker, CircuitState, Cache, NegativeCache, TokioSemaphore};
     use std::time::Duration;
 
     /// NegativeCache: write then skip — a set() followed by is_cached() returns true.

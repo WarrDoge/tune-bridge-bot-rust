@@ -3,6 +3,7 @@ use teloxide::dispatching2::UpdateFilterExt;
 use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, ParseMode, Update, Message};
 use teloxide::Bot;
 use teloxide::dptree;
+#[allow(deprecated)]
 use teloxide::prelude::*;
 use tracing::{info, warn};
 
@@ -42,10 +43,7 @@ impl MusicBot {
             shared_cache.clone(),
             NegativeCache::new(config.negative_cache_ttl),
             SpotifyConfig {
-                cache_ttl: config.cache_ttl,
-                negative_cache_ttl: config.negative_cache_ttl,
                 text_mirror_url: config.text_mirror_url.clone(),
-                debug: config.debug,
             },
         );
 
@@ -95,7 +93,7 @@ impl MusicBot {
                     let fetch_sem = Arc::clone(&fetch_sem);
                     let msg_sem = Arc::clone(&msg_sem);
                     async move {
-                        handle_message(msg, bot, &*orch, &*config, &*fetch_sem, &*msg_sem).await
+                        handle_message(msg, bot, &orch, &config, &fetch_sem, &msg_sem).await
                     }
                 }
             }));
@@ -372,8 +370,6 @@ async fn send_links(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     /// Verify message strings produce real newlines, not literal \\n.
     #[test]
     fn test_message_strings_have_real_newlines() {

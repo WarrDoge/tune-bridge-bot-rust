@@ -26,12 +26,9 @@ impl Cache {
         self.cache.get(key)
     }
 
+    /// Track momentum using update strategy.
     pub async fn set(&self, key: &str, value: &str) {
         self.cache.insert(key.to_string(), value.to_string()).await;
-    }
-
-    pub fn size(&self) -> u64 {
-        self.cache.entry_count() as u64
     }
 }
 
@@ -159,6 +156,8 @@ impl CircuitBreaker {
         }
     }
 
+    // KEEP: used by tests (test_circuit_breaker_transitions).
+    #[allow(dead_code)]
     pub fn state(&self) -> CircuitState {
         self.state.lock().unwrap().state
     }
@@ -170,9 +169,6 @@ impl CircuitBreaker {
 
 pub use tokio::sync::Semaphore as TokioSemaphore;
 
-pub fn new_semaphore(max: usize) -> tokio::sync::Semaphore {
-    tokio::sync::Semaphore::new(max)
-}
 
 // ============================================================================
 // HTTP CLIENT
@@ -258,10 +254,6 @@ impl HttpClient {
 
     pub async fn fetch_text(&self, url: &str) -> Result<String, String> {
         let resp = self.fetch(url).await?;
-        resp.text().await.map_err(|e| format!("failed to read body: {}", e))
-    }
-
-    pub fn inner(&self) -> &Client {
-        &self.client
+        resp.text().await.map_err(|e| format!("failed to read body: {e}"))
     }
 }

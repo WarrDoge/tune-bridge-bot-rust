@@ -5,6 +5,7 @@ use std::time::Duration;
 #[derive(Debug, Clone)]
 pub struct Config {
     pub telegram_token: String,
+    #[allow(dead_code)]
     pub debug: bool,
     pub max_concurrent_fetches: usize,
     pub max_concurrent_messages: usize,
@@ -116,6 +117,7 @@ pub struct SongInfo {
 }
 
 impl SongInfo {
+    #[allow(dead_code)]
     pub fn display(&self) -> String {
         let artist = if self.artist.trim().is_empty() {
             "Unknown Artist"
@@ -161,8 +163,8 @@ pub(crate) static RE_CAMEL_CASE: LazyLock<Regex> =
 // Spotify patterns
 pub static RE_SPOTIFY_TRACK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:^|/)(?:intl-[a-z]{2}/)?track/([A-Za-z0-9]+)").unwrap());
-pub static RE_SPOTIFY_ALBUM: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?:^|/)(?:intl-[a-z]{2}/)?album/([A-Za-z0-9]+)").unwrap());
+// RE_SPOTIFY_ALBUM removed: DDG album→track fallback was never wired
+// (REVIEW-FINDINGS #7). Re-add with the full fallback logic if needed.
 pub static RE_SPOTIFY_URI: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"spotify:track:([A-Za-z0-9]+)").unwrap());
 pub(crate) static RE_NEXT_DATA: LazyLock<Regex> =
@@ -214,18 +216,9 @@ pub fn normalize_for_match(s: &str) -> String {
     let s = s.to_lowercase();
     let s = RE_PAREN_BLOCK.replace_all(&s, "");
     let s = s
-        .replace('-', " ")
-        .replace('—', " ")
-        .replace('–', " ")
-        .replace('·', " ")
-        .replace('.', " ")
-        .replace(',', " ")
-        .replace('!', " ")
-        .replace('?', " ")
-        .replace('/', " ")
+        .replace(['-', '—', '–', '·', '.', ',', '!', '?', '/'], " ")
         .replace('&', " and ")
-        .replace('\'', " ")
-        .replace('"', " ");
+        .replace(['\'', '"'], " ");
 
     let fancy = ['\u{00AB}', '\u{00BB}', '\u{201C}', '\u{201D}',
                  '\u{201E}', '\u{2019}', '\u{2018}'];
@@ -300,6 +293,8 @@ pub fn looks_like_artist_list(s: &str) -> bool {
 }
 
 /// Calculate similarity score between two strings (0.0 to 1.0)
+/// KEEP: fuzzy matching utility used in tests, available for runtime scoring.
+#[allow(dead_code)]
 pub fn calculate_similarity(s1: &str, s2: &str) -> f64 {
     if s1.is_empty() || s2.is_empty() {
         return 0.0;
