@@ -513,6 +513,8 @@ impl Spotify {
 #[async_trait]
 impl Extractor for Spotify {
     async fn extract_song_info(&self, url: &str) -> Result<SongInfo, String> {
+        validate_url(url)?;
+
         // Check cache
         let cache_key = format!("info:{}", url);
         if let Some(cached) = self.cache.get(&cache_key) {
@@ -721,6 +723,8 @@ impl YouTube {
 #[async_trait]
 impl Extractor for YouTube {
     async fn extract_song_info(&self, url: &str) -> Result<SongInfo, String> {
+        validate_url(url)?;
+
         let platform = if url.contains("youtube.com") && !url.contains("music.youtube.com") {
             "YouTube"
         } else {
@@ -1068,6 +1072,8 @@ impl AppleMusic {
 #[async_trait]
 impl Extractor for AppleMusic {
     async fn extract_song_info(&self, url: &str) -> Result<SongInfo, String> {
+        validate_url(url)?;
+
         let cache_key = format!("info:{}", url);
         if let Some(cached) = self.cache.get(&cache_key) {
             if let Ok(si) = serde_json::from_str::<SongInfo>(&cached) {
@@ -1402,6 +1408,7 @@ fn require_non_empty_body(body: &str, context: &str) -> Result<(), String> {
 
 /// Fetch and deserialize JSON from a URL, with a per-layer timeout.
 /// Returns a structured error that distinguishes timeouts from other failures.
+#[allow(dead_code)]
 async fn fetch_json_with_timeout<T: serde::de::DeserializeOwned>(
     http: &HttpClient,
     url: &str,
@@ -1422,12 +1429,14 @@ async fn fetch_json_with_timeout<T: serde::de::DeserializeOwned>(
 /// rate-limited (HTTP 429). Returns true when the upstream is asking us
 /// to slow down, enabling callers to apply additional backoff or surface
 /// a distinct message.
+#[allow(dead_code)]
 fn is_rate_limited_error(err: &str) -> bool {
     err.contains("429") || err.contains("rate limit") || err.contains("too many requests")
 }
 
 /// Check if an error message indicates the upstream timed out or didn't
 /// respond in time.
+#[allow(dead_code)]
 fn is_timeout_error(err: &str) -> bool {
     err.contains("timeout")
         || err.contains("timed out")
@@ -1439,6 +1448,7 @@ fn is_timeout_error(err: &str) -> bool {
 /// requests already have a client-level timeout (from Config.request_timeout),
 /// but this guards against a layer that makes multiple sequential HTTP calls
 /// taking too long overall.
+#[allow(dead_code)]
 const LAYER_TIMEOUT_SECS: u64 = 30;
 
 #[cfg(test)]
