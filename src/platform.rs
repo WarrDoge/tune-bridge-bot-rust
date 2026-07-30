@@ -1374,6 +1374,73 @@ fn resolve_ddg_link(href: &str) -> String {
 
 impl<T: Extractor + Searcher> Platform for T {}
 
+// ============================================================================
+// ERROR-HANDLING HELPERS
+// ============================================================================
+
+/// Validate that a URL is not empty and has a recognizable scheme.
+/// Catches malformed URLs early, before an HTTP request is attempted.
+fn validate_url(url: &str) -> Result<(), String> {
+    if url.is_empty() {
+        return Err("url is empty".to_string());
+    }
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(format!("unsupported URL scheme: {}", url));
+    }
+    Ok(())
+}
+
+/// Check that a fetched body is not empty. A successful HTTP 200 with an empty
+/// body is a malformed-response signal that callers should treat as an error
+/// rather than attempting to parse nothing.
+fn require_non_empty_body(body: &str, context: &str) -> Result<(), String> {
+    if body.trim().is_empty() {
+        return Err(format!("empty body from {}", context));
+    }
+    Ok(())
+}
+
+/// Fetch and deserialize JSON from a URL, with a per-layer timeout.
+/// Returns a structured error that distinguishes timeouts from other failures.
+async fn fetch_json_with_timeout<T: serde::de::DeserializeOwned>(
+    http: &HttpClient,
+    url: &str,
+    timeout: std::time::Duration,
+    context: &str,
+) -> Result<T, String> {
+    let body = http.fetch_text(url).await?;
+    require_non_empty_body(&body, context)?;
+    tokio::time::timeout(timeout, async {
+        serde_json::from_str::<T>(&body)
+            .map_err(|e| format!("{} JSON decode error: {}", context, e))
+    })
+    .await
+    .map_err(|_| format!("{} JSON decode timed out", context))?
+}
+
+/// Check if an error message from HttpClient indicates the request was
+/// rate-limited (HTTP 429). Returns true when the upstream is asking us
+/// to slow down, enabling callers to apply additional backoff or surface
+/// a distinct message.
+fn is_rate_limited_error(err: &str) -> bool {
+    err.contains("429") || err.contains("rate limit") || err.contains("too many requests")
+}
+
+/// Check if an error message indicates the upstream timed out or didn't
+/// respond in time.
+fn is_timeout_error(err: &str) -> bool {
+    err.contains("timeout")
+        || err.contains("timed out")
+        || err.contains("connection reset")
+        || err.contains("no response")
+}
+
+/// Committed per-extraction-layer timeout in seconds. Individual HTTP
+/// requests already have a client-level timeout (from Config.request_timeout),
+/// but this guards against a layer that makes multiple sequential HTTP calls
+/// taking too long overall.
+const LAYER_TIMEOUT_SECS: u64 = 30;
+
 #[cfg(test)]
 mod tests {
     use crate::infra::{CircuitBreaker, CircuitState, Cache, NegativeCache, TokioSemaphore};

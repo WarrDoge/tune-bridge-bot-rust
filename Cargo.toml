@@ -47,3 +47,6 @@ async-trait = "0.1"
 
 # Fast random
 fastrand = "1"
+
+[dev-dependencies]
+wiremock = "0.6"
