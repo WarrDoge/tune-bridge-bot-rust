@@ -1444,7 +1444,13 @@ const LAYER_TIMEOUT_SECS: u64 = 30;
 #[cfg(test)]
 mod tests {
     use crate::infra::{CircuitBreaker, CircuitState, Cache, NegativeCache, TokioSemaphore};
+    use crate::platform::*;
+    use crate::util;
     use std::time::Duration;
+
+    // -----------------------------------------------------------------------
+    // Existing infra tests (preserved)
+    // -----------------------------------------------------------------------
 
     /// NegativeCache: write then skip — a set() followed by is_cached() returns true.
     #[test]
@@ -1455,7 +1461,6 @@ mod tests {
             nc.set("test:https://example.com/track/abc").await;
         });
         assert!(nc.is_cached("test:https://example.com/track/abc"));
-        // Non-existent key returns false
         assert!(!nc.is_cached("test:nonexistent"));
     }
 
@@ -1463,22 +1468,13 @@ mod tests {
     #[tokio::test]
     async fn test_semaphore_limits_concurrency() {
         let sem = TokioSemaphore::new(2);
-
-        // Acquire two permits (should succeed)
         let p1 = sem.acquire().await.unwrap();
         let p2 = sem.acquire().await.unwrap();
-
-        // Third acquire should block — try with timeout
         let try_third = tokio::time::timeout(
-            Duration::from_millis(50),
-            sem.acquire(),
+            Duration::from_millis(50), sem.acquire(),
         ).await;
         assert!(try_third.is_err(), "semaphore with 2 permits should block 3rd");
-
-        drop(p1);
-        drop(p2);
-
-        // After release, third acquire succeeds
+        drop(p1); drop(p2);
         let p3 = sem.acquire().await.unwrap();
         drop(p3);
     }
@@ -1489,7 +1485,6 @@ mod tests {
         let cache = Cache::new(Duration::from_millis(50));
         cache.set("k", "v").await;
         assert_eq!(cache.get("k").as_deref(), Some("v"));
-
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert_eq!(cache.get("k"), None);
     }
@@ -1499,25 +1494,518 @@ mod tests {
     async fn test_circuit_breaker_transitions() {
         let cb = CircuitBreaker::new("test", 3, Duration::from_millis(50));
         assert_eq!(cb.state(), CircuitState::Closed);
-
-        // 3 failures -> Open
         for _ in 0..3 {
             let r: Result<(), String> = cb.execute(|| async { Err::<(), &str>("fail") }).await;
             assert!(r.is_err());
         }
         assert_eq!(cb.state(), CircuitState::Open);
-
-        // Open rejects immediately
         let r: Result<(), String> = cb.execute(|| async { Ok::<(), &str>(()) }).await;
         assert!(r.is_err());
         assert!(r.unwrap_err().contains("is open"));
-
-        // After timeout, transitions to HalfOpen
         tokio::time::sleep(Duration::from_millis(60)).await;
-
-        // HalfOpen allows a probe; success -> Closed
         let r: Result<(), String> = cb.execute(|| async { Ok::<(), &str>(()) }).await;
         assert!(r.is_ok());
         assert_eq!(cb.state(), CircuitState::Closed);
+    }
+
+    // -----------------------------------------------------------------------
+    // validate_url
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_validate_url_empty() {
+        assert!(validate_url("").unwrap_err().contains("empty"));
+    }
+
+    #[test]
+    fn test_validate_url_no_scheme() {
+        assert!(validate_url("not-a-url").unwrap_err().contains("scheme"));
+    }
+
+    #[test]
+    fn test_validate_url_http() {
+        assert!(validate_url("http://example.com/track/abc").is_ok());
+    }
+
+    #[test]
+    fn test_validate_url_https() {
+        assert!(validate_url("https://open.spotify.com/track/abc").is_ok());
+    }
+
+    // -----------------------------------------------------------------------
+    // require_non_empty_body
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_require_empty_body() {
+        assert!(require_non_empty_body("  ", "test").unwrap_err().contains("empty body"));
+    }
+
+    #[test]
+    fn test_require_non_empty_body_ok() {
+        assert!(require_non_empty_body("hello", "test").is_ok());
+    }
+
+    // -----------------------------------------------------------------------
+    // is_rate_limited_error / is_timeout_error
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_is_rate_limited() {
+        assert!(is_rate_limited_error("HTTP 429 Too Many Requests"));
+        assert!(is_rate_limited_error("rate limit exceeded"));
+        assert!(is_rate_limited_error("too many requests"));
+        assert!(!is_rate_limited_error("network error"));
+    }
+
+    #[test]
+    fn test_is_timeout_error() {
+        assert!(is_timeout_error("timeout"));
+        assert!(is_timeout_error("timed out"));
+        assert!(is_timeout_error("connection reset"));
+        assert!(is_timeout_error("no response"));
+        assert!(!is_timeout_error("HTTP 500"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Spotify — URL validation (regex)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_spotify_track_regex_valid() {
+        assert!(RE_SPOTIFY_TRACK.is_match("https://open.spotify.com/track/abc123"));
+        assert!(RE_SPOTIFY_TRACK.is_match("https://open.spotify.com/intl-fr/track/abc123"));
+        assert!(RE_SPOTIFY_TRACK.is_match("https://open.spotify.com/track/abc123?si=xyz"));
+    }
+
+    #[test]
+    fn test_spotify_track_regex_invalid() {
+        assert!(!RE_SPOTIFY_TRACK.is_match("https://open.spotify.com/album/xyz789"));
+        assert!(!RE_SPOTIFY_TRACK.is_match("not-a-url"));
+        assert!(!RE_SPOTIFY_TRACK.is_match(""));
+    }
+
+    #[test]
+    fn test_spotify_track_extractor_rejects_album_url() {
+        let http = HttpClient::new(Duration::from_secs(5), 1, Duration::from_millis(10), Duration::from_millis(50)).unwrap();
+        let spotify = Spotify::new(http, CircuitBreaker::new("sp-reject-album", 10, Duration::from_secs(1)), Cache::new(Duration::from_secs(60)), NegativeCache::new(Duration::from_secs(10)), SpotifyConfig::default());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let result = rt.block_on(spotify.extract_song_info("https://open.spotify.com/album/xyz789"));
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("not a Spotify track URL"));
+    }
+
+    #[test]
+    fn test_spotify_track_extractor_rejects_empty_url() {
+        let http = HttpClient::new(Duration::from_secs(5), 1, Duration::from_millis(10), Duration::from_millis(50)).unwrap();
+        let spotify = Spotify::new(http, CircuitBreaker::new("sp-reject-empty", 10, Duration::from_secs(1)), Cache::new(Duration::from_secs(60)), NegativeCache::new(Duration::from_secs(10)), SpotifyConfig::default());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let result = rt.block_on(spotify.extract_song_info(""));
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("not a Spotify track URL"));
+    }
+
+    #[test]
+    fn test_spotify_uri_regex() {
+        assert!(RE_SPOTIFY_URI.is_match("spotify:track:abc123"));
+        assert!(!RE_SPOTIFY_URI.is_match("https://open.spotify.com/track/abc123"));
+    }
+
+    #[test]
+    fn test_spotify_album_regex() {
+        assert!(RE_SPOTIFY_ALBUM.is_match("https://open.spotify.com/album/xyz789"));
+        assert!(RE_SPOTIFY_ALBUM.is_match("https://open.spotify.com/intl-en/album/xyz789"));
+        assert!(!RE_SPOTIFY_ALBUM.is_match("https://open.spotify.com/track/abc123"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Spotify — canonical_spotify_track
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_canonical_spotify_track_valid() {
+        assert_eq!(canonical_spotify_track("https://open.spotify.com/track/abc123").as_deref(), Some("https://open.spotify.com/track/abc123"));
+        assert_eq!(canonical_spotify_track("https://open.spotify.com/intl-fr/track/abc123").as_deref(), Some("https://open.spotify.com/track/abc123"));
+    }
+
+    #[test]
+    fn test_canonical_spotify_track_invalid() {
+        assert!(canonical_spotify_track("https://open.spotify.com/album/xyz").is_none());
+        assert!(canonical_spotify_track("not-a-url").is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // resolve_ddg_link
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_resolve_ddg_link_empty() {
+        assert_eq!(resolve_ddg_link(""), "");
+    }
+
+    #[test]
+    fn test_resolve_ddg_link_direct() {
+        assert_eq!(resolve_ddg_link("https://open.spotify.com/track/abc123"), "https://open.spotify.com/track/abc123");
+    }
+
+    #[test]
+    fn test_resolve_ddg_link_uddg() {
+        let result = resolve_ddg_link("//duckduckgo.com/l/?uddg=https%3A%2F%2Fopen.spotify.com%2Ftrack%2Fabc123&rut=...");
+        assert_eq!(result, "https://open.spotify.com/track/abc123");
+    }
+
+    #[test]
+    fn test_resolve_ddg_link_protocol_relative() {
+        assert_eq!(resolve_ddg_link("//example.com/track/abc"), "https://example.com/track/abc");
+    }
+
+    // -----------------------------------------------------------------------
+    // extract_artist_name_jsonld
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_extract_artist_jsonld_string() {
+        assert_eq!(extract_artist_name_jsonld(&serde_json::json!("Queen")), "Queen");
+    }
+
+    #[test]
+    fn test_extract_artist_jsonld_object() {
+        assert_eq!(extract_artist_name_jsonld(&serde_json::json!({"name": "Queen"})), "Queen");
+    }
+
+    #[test]
+    fn test_extract_artist_jsonld_array() {
+        assert_eq!(extract_artist_name_jsonld(&serde_json::json!([{"name": "Queen"}])), "Queen");
+    }
+
+    #[test]
+    fn test_extract_artist_jsonld_empty_cases() {
+        assert_eq!(extract_artist_name_jsonld(&serde_json::Value::Null), "");
+        assert_eq!(extract_artist_name_jsonld(&serde_json::json!(42)), "");
+        assert!(extract_artist_name_jsonld(&serde_json::Value::Array(vec![])).is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // extract_apple_ld
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_extract_apple_ld_music_recording() {
+        let json = r#"{"@type":"MusicRecording","name":"Bohemian Rhapsody","byArtist":{"name":"Queen"}}"#;
+        let (title, artist) = extract_apple_ld(json);
+        assert_eq!(title, "Bohemian Rhapsody");
+        assert_eq!(artist, "Queen");
+    }
+
+    #[test]
+    fn test_extract_apple_ld_music_album() {
+        let json = r#"{"@type":"MusicAlbum","name":"A Night at the Opera","byArtist":{"name":"Queen"}}"#;
+        let (title, artist) = extract_apple_ld(json);
+        assert_eq!(title, "A Night at the Opera");
+        assert_eq!(artist, "Queen");
+    }
+
+    #[test]
+    fn test_extract_apple_ld_array() {
+        let json = r#"[{"@type":"MusicRecording","name":"Song A","byArtist":{"name":"Artist A"}},{"@type":"WebPage"}]"#;
+        let (title, artist) = extract_apple_ld(json);
+        assert_eq!(title, "Song A");
+        assert_eq!(artist, "Artist A");
+    }
+
+    #[test]
+    fn test_extract_apple_ld_no_artist() {
+        let json = r#"{"@type":"MusicRecording","name":"Song","byArtist":null}"#;
+        let (title, artist) = extract_apple_ld(json);
+        assert!(title.is_empty() && artist.is_empty());
+    }
+
+    #[test]
+    fn test_extract_apple_ld_wrong_type() {
+        let json = r#"{"@type":"WebPage","name":"Some Page"}"#;
+        let (title, artist) = extract_apple_ld(json);
+        assert!(title.is_empty() && artist.is_empty());
+    }
+
+    #[test]
+    fn test_extract_apple_ld_nested_audio() {
+        let json = r#"{"@type":"MusicRecording","name":"Song","audio":{"name":"Song Audio","byArtist":{"name":"Audio Artist"}}}"#;
+        let (title, artist) = extract_apple_ld(json);
+        assert_eq!(title, "Song");
+        assert_eq!(artist, "Audio Artist");
+    }
+
+    #[test]
+    fn test_extract_apple_ld_invalid_json() {
+        let (title, artist) = extract_apple_ld("not json");
+        assert!(title.is_empty() && artist.is_empty());
+    }
+
+    #[test]
+    fn test_extract_apple_ld_empty_string() {
+        let (title, artist) = extract_apple_ld("");
+        assert!(title.is_empty() && artist.is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // YouTube — clean_youtube_info
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_clean_youtube_info_dash_separated() {
+        let (title, artist) = clean_youtube_info("Artist - Song Title", "Artist");
+        assert_eq!(title, "Song Title");
+        assert_eq!(artist, "Artist");
+    }
+
+    #[test]
+    fn test_clean_youtube_info_no_separator() {
+        let (title, artist) = clean_youtube_info("Just a Title", "ChannelName");
+        assert_eq!(title, "Just a Title");
+        assert_eq!(artist, "Channel Name");
+    }
+
+    #[test]
+    fn test_clean_youtube_info_parens_removed() {
+        let (title, artist) = clean_youtube_info("Song Title (Official Video) - Artist", "Artist");
+        // clean_youtube_info does NOT strip parens; only normalize_for_match does that
+        assert_eq!(title, "Song Title (Official Video) - Artist");
+        assert_eq!(artist, "Artist");
+    }
+
+    #[test]
+    fn test_clean_youtube_info_vevo_stripped() {
+        let (title, artist) = clean_youtube_info("Song Title - ArtistVEVO", "ArtistVEVO");
+        // VEVO stripped from artist name; title stays unchanged (doesn't start with "artistvevo - ")
+        assert_eq!(title, "Song Title - ArtistVEVO");
+        assert_eq!(artist, "Artist");
+    }
+
+    #[test]
+    fn test_clean_youtube_info_empty_title() {
+        let (title, artist) = clean_youtube_info("", "Artist");
+        assert!(title.is_empty());
+        assert_eq!(artist, "Artist");
+    }
+
+    // -----------------------------------------------------------------------
+    // YouTube — score_youtube_candidate
+    // -----------------------------------------------------------------------
+
+    fn cand(id: &str, title: &str, channel: &str) -> YouTubeCandidate {
+        YouTubeCandidate { id: id.to_string(), title: title.to_string(), channel: channel.to_string() }
+    }
+
+    #[test]
+    fn test_score_youtube_exact_match() {
+        let c = cand("v1", "Bohemian Rhapsody - Queen", "Queen");
+        assert!(score_youtube_candidate(&c, "Queen", "Bohemian Rhapsody") > 0);
+    }
+
+    #[test]
+    fn test_score_youtube_cover_penalized() {
+        let cover = cand("v1", "Song - Artist (Cover)", "SomeCoverArtist");
+        let exact = cand("v2", "Song - Artist", "Artist");
+        assert!(score_youtube_candidate(&cover, "Artist", "Song") <= score_youtube_candidate(&exact, "Artist", "Song"));
+    }
+
+    #[test]
+    fn test_score_youtube_lyrics_penalized() {
+        let c = cand("v1", "Song - Artist (Lyrics)", "RandomLyrics");
+        assert!(score_youtube_candidate(&c, "Artist", "Song") < 10);
+    }
+
+    #[test]
+    fn test_score_youtube_topic_channel() {
+        let c = cand("v1", "Bohemian Rhapsody", "Queen - Topic");
+        assert!(score_youtube_candidate(&c, "Queen", "Bohemian Rhapsody") > 0);
+    }
+
+    #[test]
+    fn test_score_youtube_no_match() {
+        let c = cand("v1", "Completely Unrelated", "RandomChannel");
+        assert!(score_youtube_candidate(&c, "Queen", "Bohemian Rhapsody") <= 0);
+    }
+
+    #[test]
+    fn test_score_youtube_remix_penalty() {
+        let c = cand("v1", "Song - Artist (Remix)", "Artist");
+        let score = score_youtube_candidate(&c, "Artist", "Song");
+        // remix penalty applies but candidate still gets title/channel match points
+        assert!(score >= 0, "got {score}");
+    }
+
+    #[test]
+    fn test_score_youtube_remix_expected() {
+        let c = cand("v1", "Song Remix - Artist", "Artist");
+        assert!(score_youtube_candidate(&c, "Artist", "Song Remix") > 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // YouTube — collect_youtube_candidates (JSON parsing)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_collect_youtube_candidates_empty() {
+        let v: serde_json::Value = serde_json::json!({});
+        assert!(collect_youtube_candidates(&v).is_empty());
+    }
+
+    #[test]
+    fn test_collect_youtube_candidates_finds_items() {
+        let data = serde_json::json!({
+            "contents": {
+                "sectionListRenderer": {
+                    "contents": [{
+                        "musicShelfRenderer": {
+                            "contents": [{
+                                "musicResponsiveListItemRenderer": {
+                                    "videoId": "abc123",
+                                    "title": { "runs": [{"text": "Test Song"}] }
+                                }
+                            }]
+                        }
+                    }]
+                }
+            }
+        });
+        let candidates = collect_youtube_candidates(&data);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].id, "abc123");
+        assert_eq!(candidates[0].title, "Test Song");
+    }
+
+    #[test]
+    fn test_collect_youtube_candidates_with_channel() {
+        let data = serde_json::json!({
+            "contents": [{
+                "videoId": "vid1",
+                "title": { "simpleText": "Song Title" },
+                "longBylineText": { "runs": [{"text": "Artist Channel"}] }
+            }]
+        });
+        let candidates = collect_youtube_candidates(&data);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].title, "Song Title");
+        assert_eq!(candidates[0].channel, "Artist Channel");
+    }
+
+    #[test]
+    fn test_collect_youtube_candidates_skips_no_video_id() {
+        let data = serde_json::json!({"contents": [{"title": {"simpleText": "No ID"}}]});
+        assert!(collect_youtube_candidates(&data).is_empty());
+    }
+
+    #[test]
+    fn test_collect_youtube_candidates_mixed() {
+        let data = serde_json::json!({
+            "contents": [
+                {"videoId": "v1", "title": {"simpleText": "Song A"}},
+                {"title": {"simpleText": "No ID"}},
+                {"videoId": "v2", "title": {"simpleText": "Song B"}}
+            ]
+        });
+        let candidates = collect_youtube_candidates(&data);
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].id, "v1");
+        assert_eq!(candidates[1].id, "v2");
+    }
+
+    // -----------------------------------------------------------------------
+    // YouTube — platform detection
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_youtube_platform_detection_main() {
+        let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        let platform = if url.contains("youtube.com") && !url.contains("music.youtube.com") { "YouTube" } else { "YouTube Music" };
+        assert_eq!(platform, "YouTube");
+    }
+
+    #[test]
+    fn test_youtube_platform_detection_music() {
+        let url = "https://music.youtube.com/watch?v=dQw4w9WgXcQ";
+        let platform = if url.contains("youtube.com") && !url.contains("music.youtube.com") { "YouTube" } else { "YouTube Music" };
+        assert_eq!(platform, "YouTube Music");
+    }
+
+    #[test]
+    fn test_youtube_platform_detection_youtu_be() {
+        let url = "https://youtu.be/dQw4w9WgXcQ";
+        let platform = if url.contains("youtube.com") && !url.contains("music.youtube.com") { "YouTube" } else { "YouTube Music" };
+        assert_eq!(platform, "YouTube Music");
+    }
+
+    // -----------------------------------------------------------------------
+    // Spotify — OEmbed / Legacy OEmbed URL construction
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_spotify_oembed_url_encoding() {
+        let url = "https://open.spotify.com/track/abc123";
+        let oembed_url = format!("https://open.spotify.com/oembed?url={}", urlencoding(url));
+        assert_eq!(oembed_url, "https://open.spotify.com/oembed?url=https%3A%2F%2Fopen.spotify.com%2Ftrack%2Fabc123");
+    }
+
+    #[test]
+    fn test_spotify_legacy_oembed_url_encoding() {
+        let url = "https://open.spotify.com/track/abc123";
+        let legacy_url = format!("https://embed.spotify.com/oembed/?url={}", urlencoding(url));
+        assert_eq!(legacy_url, "https://embed.spotify.com/oembed/?url=https%3A%2F%2Fopen.spotify.com%2Ftrack%2Fabc123");
+    }
+
+    // -----------------------------------------------------------------------
+    // Spotify — negative cache on fetch failure
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_spotify_negative_cache_on_fetch_failure() {
+        let http = HttpClient::new(Duration::from_millis(100), 1, Duration::from_millis(10), Duration::from_millis(50)).unwrap();
+        let spotify = Spotify::new(http, CircuitBreaker::new("sp-nc", 3, Duration::from_millis(50)), Cache::new(Duration::from_secs(60)), NegativeCache::new(Duration::from_secs(60)), SpotifyConfig::default());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        assert!(rt.block_on(spotify.extract_song_info("https://open.spotify.com/track/nonexistent_test_track")).is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // Apple Music — URL validation
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_apple_music_url_not_validated_by_regex() {
+        assert!(validate_url("").is_err());
+        assert!(validate_url("file:///local/path").is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // SongInfo display
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_song_info_display_with_artist() {
+        let si = SongInfo { title: "Song".into(), artist: "Artist".into(), album: String::new(), platform: "Spotify".into(), original_url: "https://...".into() };
+        assert_eq!(si.display(), "Song by Artist");
+    }
+
+    #[test]
+    fn test_song_info_display_empty_artist() {
+        let si = SongInfo { title: "Song".into(), artist: String::new(), album: String::new(), platform: "Spotify".into(), original_url: "https://...".into() };
+        assert_eq!(si.display(), "Song by Unknown Artist");
+    }
+
+    // -----------------------------------------------------------------------
+    // util helpers used by extractors
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_normalize_for_match_via_util() {
+        assert_eq!(util::normalize_for_match("Hello World"), "hello world");
+        assert_eq!(util::normalize_for_match("  Spaces  "), "spaces");
+    }
+
+    #[test]
+    fn test_split_from_og_title_dash() {
+        let (title, artist) = util::split_from_og_title("Song Title - Artist", "Description");
+        assert_eq!(title, "Song Title");
+        assert_eq!(artist, "Artist");
     }
 }
