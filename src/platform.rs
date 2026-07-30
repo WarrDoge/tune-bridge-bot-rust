@@ -1453,8 +1453,8 @@ const LAYER_TIMEOUT_SECS: u64 = 30;
 
 #[cfg(test)]
 mod tests {
-    use crate::infra::{CircuitBreaker, CircuitState, Cache, HttpClient, NegativeCache, TokioSemaphore};
-    use crate::platform::{AppleMusic, Extractor, Spotify, YouTube};
+    use crate::infra::{CircuitBreaker, CircuitState, Cache, NegativeCache, TokioSemaphore};
+    use crate::platform::Extractor;
     use std::time::Duration;
 
     /// NegativeCache: write then skip — a set() followed by is_cached() returns true.
