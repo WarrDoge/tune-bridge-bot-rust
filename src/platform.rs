@@ -1453,7 +1453,8 @@ const LAYER_TIMEOUT_SECS: u64 = 30;
 
 #[cfg(test)]
 mod tests {
-    use crate::infra::{CircuitBreaker, CircuitState, Cache, NegativeCache, TokioSemaphore};
+    use crate::infra::{CircuitBreaker, CircuitState, Cache, HttpClient, NegativeCache, TokioSemaphore};
+    use crate::platform::{AppleMusic, Extractor, Spotify, YouTube};
     use std::time::Duration;
 
     /// NegativeCache: write then skip — a set() followed by is_cached() returns true.
@@ -1529,5 +1530,148 @@ mod tests {
         let r: Result<(), String> = cb.execute(|| async { Ok::<(), &str>(()) }).await;
         assert!(r.is_ok());
         assert_eq!(cb.state(), CircuitState::Closed);
+    }
+
+    // ========================================================================
+    // ERROR-HANDLING HELPER TESTS
+    // ========================================================================
+
+    /// validate_url: rejects empty string.
+    #[test]
+    fn test_validate_url_rejects_empty() {
+        assert!(super::validate_url("").is_err());
+    }
+
+    /// validate_url: rejects non-HTTP schemes.
+    #[test]
+    fn test_validate_url_rejects_bad_scheme() {
+        assert!(super::validate_url("ftp://example.com").is_err());
+        assert!(super::validate_url("data:text/plain,hello").is_err());
+        assert!(super::validate_url("not-a-url").is_err());
+    }
+
+    /// validate_url: accepts http and https.
+    #[test]
+    fn test_validate_url_accepts_http() {
+        assert!(super::validate_url("http://example.com").is_ok());
+        assert!(super::validate_url("https://open.spotify.com/track/abc").is_ok());
+    }
+
+    /// require_non_empty_body: rejects empty / whitespace-only bodies.
+    #[test]
+    fn test_require_non_empty_body_rejects_empty() {
+        assert!(super::require_non_empty_body("", "test").is_err());
+        assert!(super::require_non_empty_body("   ", "test").is_err());
+        assert!(super::require_non_empty_body("\n\t\n", "test").is_err());
+    }
+
+    /// require_non_empty_body: accepts non-empty bodies.
+    #[test]
+    fn test_require_non_empty_body_accepts_content() {
+        assert!(super::require_non_empty_body("hello", "test").is_ok());
+        assert!(super::require_non_empty_body("{}", "test").is_ok());
+        assert!(super::require_non_empty_body("<html></html>", "test").is_ok());
+    }
+
+    /// is_rate_limited_error: detects 429 and rate-limit related messages.
+    #[test]
+    fn test_is_rate_limited_error_detects_429() {
+        assert!(super::is_rate_limited_error("status 429 for https://example.com"));
+        assert!(super::is_rate_limited_error("rate limit exceeded"));
+        assert!(super::is_rate_limited_error("too many requests, try again later"));
+        assert!(!super::is_rate_limited_error("status 404 for https://example.com"));
+        assert!(!super::is_rate_limited_error("connection refused"));
+    }
+
+    /// is_timeout_error: detects timeout-related messages.
+    #[test]
+    fn test_is_timeout_error_detects_timeouts() {
+        assert!(super::is_timeout_error("operation timed out"));
+        assert!(super::is_timeout_error("connection reset by peer"));
+        assert!(super::is_timeout_error("no response from server"));
+        assert!(super::is_timeout_error("timeout after 30s"));
+        assert!(!super::is_timeout_error("status 429 for https://example.com"));
+        assert!(!super::is_timeout_error("malformed response"));
+    }
+
+    /// Spotify extract_song_info rejects invalid URLs early via validate_url.
+    /// This test would FAIL without the validate_url() call added to Spotify's
+    /// extract_song_info — the old code would panic on empty URL regex match or
+    /// proceed to HTTP fetch a bogus URL.
+    #[tokio::test]
+    async fn test_spotify_rejects_invalid_url_early() {
+        let http = crate::infra::HttpClient::new(
+            Duration::from_secs(5), 1,
+            Duration::from_millis(50), Duration::from_millis(100),
+        ).unwrap();
+        let breaker = CircuitBreaker::new("spotify-test", 3, Duration::from_secs(60));
+        let cache = Cache::new(Duration::from_secs(60));
+        let nc = NegativeCache::new(Duration::from_secs(60));
+        let spotify = super::Spotify::new(
+            http, breaker, cache, nc, super::SpotifyConfig::default(),
+        );
+
+        let err = spotify.extract_song_info("").await.unwrap_err();
+        assert!(err.contains("url is empty"), "expected url-is-empty error, got: {err}");
+
+        let err = spotify.extract_song_info("not-a-url").await.unwrap_err();
+        assert!(err.contains("unsupported URL scheme"), "expected scheme error, got: {err}");
+    }
+
+    /// YouTube extract_song_info rejects invalid URLs early via validate_url.
+    #[tokio::test]
+    async fn test_youtube_rejects_invalid_url_early() {
+        let http = crate::infra::HttpClient::new(
+            Duration::from_secs(5), 1,
+            Duration::from_millis(50), Duration::from_millis(100),
+        ).unwrap();
+        let cache = Cache::new(Duration::from_secs(60));
+        let yt = super::YouTube::new(http, cache);
+
+        let err = yt.extract_song_info("").await.unwrap_err();
+        assert!(err.contains("url is empty"), "expected url-is-empty error, got: {err}");
+    }
+
+    /// Apple Music extract_song_info rejects invalid URLs early via validate_url.
+    #[tokio::test]
+    async fn test_apple_music_rejects_invalid_url_early() {
+        let http = crate::infra::HttpClient::new(
+            Duration::from_secs(5), 1,
+            Duration::from_millis(50), Duration::from_millis(100),
+        ).unwrap();
+        let cache = Cache::new(Duration::from_secs(60));
+        let am = super::AppleMusic::new(http, cache);
+
+        let err = am.extract_song_info("").await.unwrap_err();
+        assert!(err.contains("url is empty"), "expected url-is-empty error, got: {err}");
+    }
+
+    /// CircuitBreaker consecutive failures: each failure increments the counter.
+    #[tokio::test]
+    async fn test_circuit_breaker_counts_consecutive_failures() {
+        let cb = CircuitBreaker::new("fail-count", 5, Duration::from_secs(60));
+        assert_eq!(cb.state(), CircuitState::Closed);
+
+        for _ in 0..4 {
+            let r: Result<(), String> = cb.execute(|| async { Err::<(), &str>("fail") }).await;
+            assert!(r.is_err(), "expected error on failure");
+        }
+        // 4 failures, not yet at max_fails=5, so state is still Closed
+        assert_eq!(cb.state(), CircuitState::Closed);
+
+        // 5th failure trips the breaker
+        let r: Result<(), String> = cb.execute(|| async { Err::<(), &str>("fail") }).await;
+        assert!(r.is_err());
+        assert_eq!(cb.state(), CircuitState::Open);
+    }
+
+    /// NegativeCache TTL: entries expire after their TTL elapses.
+    #[tokio::test]
+    async fn test_negative_cache_ttl_expiry() {
+        let nc = NegativeCache::new(Duration::from_millis(30));
+        nc.set("k").await;
+        assert!(nc.is_cached("k"));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!nc.is_cached("k"), "entry should have expired");
     }
 }
