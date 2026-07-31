@@ -1376,7 +1376,9 @@ impl<T: Extractor + Searcher> Platform for T {}
 
 #[cfg(test)]
 mod tests {
-    use crate::infra::{CircuitBreaker, CircuitState, Cache, NegativeCache, TokioSemaphore};
+    use crate::infra::{CircuitBreaker, CircuitState, Cache, HttpClient, NegativeCache, TokioSemaphore};
+    use crate::platform::{Extractor, Spotify, SpotifyConfig};
+    use crate::util::RE_SPOTIFY_TRACK;
     use std::time::Duration;
 
     /// NegativeCache: write then skip — a set() followed by is_cached() returns true.
@@ -1452,5 +1454,156 @@ mod tests {
         let r: Result<(), String> = cb.execute(|| async { Ok::<(), &str>(()) }).await;
         assert!(r.is_ok());
         assert_eq!(cb.state(), CircuitState::Closed);
+    }
+
+    // ============================================================================
+    // SPOTIFY EXTRACTOR TESTS
+    // ============================================================================
+
+    /// canonical_spotify_track: standard track URL.
+    #[test]
+    fn test_canonical_spotify_track_standard() {
+        let url = "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT";
+        let result = crate::platform::canonical_spotify_track(url);
+        assert_eq!(
+            result,
+            Some("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT".to_string())
+        );
+    }
+
+    /// canonical_spotify_track: track URL with intl-xx prefix.
+    #[test]
+    fn test_canonical_spotify_track_intl() {
+        let url = "https://open.spotify.com/intl-ja/track/4cOdK2wGLETKBW3PvgPWqT";
+        let result = crate::platform::canonical_spotify_track(url);
+        assert_eq!(
+            result,
+            Some("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT".to_string())
+        );
+    }
+
+    /// canonical_spotify_track: short URL (relative path with track prefix).
+    #[test]
+    fn test_canonical_spotify_track_relative() {
+        let url = "/track/4cOdK2wGLETKBW3PvgPWqT";
+        let result = crate::platform::canonical_spotify_track(url);
+        assert_eq!(
+            result,
+            Some("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT".to_string())
+        );
+    }
+
+    /// canonical_spotify_track: spotify:track: URI (spotify URI format) — should NOT match
+    /// because RE_SPOTIFY_TRACK expects /track/ pattern.
+    #[test]
+    fn test_canonical_spotify_track_uri_format() {
+        let url = "spotify:track:4cOdK2wGLETKBW3PvgPWqT";
+        let result = crate::platform::canonical_spotify_track(url);
+        assert_eq!(result, None);
+    }
+
+    /// canonical_spotify_track: album URL should NOT match track regex.
+    #[test]
+    fn test_canonical_spotify_track_album_url() {
+        let url = "https://open.spotify.com/album/1A1B3U4oXpNUfrL4h5sFKy";
+        let result = crate::platform::canonical_spotify_track(url);
+        assert_eq!(result, None);
+    }
+
+    /// canonical_spotify_track: non-Spotify URL should NOT match.
+    #[test]
+    fn test_canonical_spotify_track_non_spotify() {
+        let url = "https://music.apple.com/us/album/test";
+        let result = crate::platform::canonical_spotify_track(url);
+        assert_eq!(result, None);
+    }
+
+    /// canonical_spotify_track: empty string returns None.
+    #[test]
+    fn test_canonical_spotify_track_empty() {
+        let url = "";
+        let result = crate::platform::canonical_spotify_track(url);
+        assert_eq!(result, None);
+    }
+
+    /// canonical_spotify_track: track URL with extra query parameters.
+    #[test]
+    fn test_canonical_spotify_track_with_query() {
+        let url = "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=abc123";
+        // The regex captures just the track ID from /track/ID, not the query part
+        let result = crate::platform::canonical_spotify_track(url);
+        assert_eq!(
+            result,
+            Some("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT".to_string())
+        );
+    }
+
+    /// canonical_spotify_track: track URL with embedded path after track ID.
+    #[test]
+    fn test_canonical_spotify_track_extra_path_segment() {
+        // "track/ID" match but only captures the 22-char base58 ID
+        let url = "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT/extra";
+        let result = crate::platform::canonical_spotify_track(url);
+        // The regex (?:^|/)track/([A-Za-z0-9]+) captures "4cOdK2wGLETKBW3PvgPWqT"
+        assert_eq!(
+            result,
+            Some("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT".to_string())
+        );
+    }
+
+    /// RE_SPOTIFY_TRACK directly: verify it extracts the correct track ID.
+    #[test]
+    fn test_re_spotify_track_id_extraction() {
+        let url = "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT";
+        let caps = RE_SPOTIFY_TRACK.captures(url).unwrap();
+        assert_eq!(caps.get(1).unwrap().as_str(), "4cOdK2wGLETKBW3PvgPWqT");
+    }
+
+    /// RE_SPOTIFY_TRACK directly: intl-xx prefix still extracts ID.
+    #[test]
+    fn test_re_spotify_track_intl_id() {
+        let url = "https://open.spotify.com/intl-fr/track/12345ABCDE";
+        let caps = RE_SPOTIFY_TRACK.captures(url).unwrap();
+        assert_eq!(caps.get(1).unwrap().as_str(), "12345ABCDE");
+    }
+
+    /// RE_SPOTIFY_TRACK directly: no match for album URLs.
+    #[test]
+    fn test_re_spotify_track_no_album() {
+        let url = "https://open.spotify.com/album/1A1B3U4oXpNUfrL4h5sFKy";
+        assert!(RE_SPOTIFY_TRACK.captures(url).is_none());
+    }
+
+    /// RE_SPOTIFY_TRACK directly: no match for playlist URLs.
+    #[test]
+    fn test_re_spotify_track_no_playlist() {
+        let url = "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M";
+        assert!(RE_SPOTIFY_TRACK.captures(url).is_none());
+    }
+
+    /// RE_SPOTIFY_TRACK directly: track ID with mixed-case base58 chars.
+    #[test]
+    fn test_re_spotify_track_mixed_case_id() {
+        let url = "https://open.spotify.com/track/3JcD0LXRXkX4O4Cpy02rvN";
+        let caps = RE_SPOTIFY_TRACK.captures(url).unwrap();
+        assert_eq!(caps.get(1).unwrap().as_str(), "3JcD0LXRXkX4O4Cpy02rvN");
+    }
+
+    /// Spotify platform_name: Extractor returns "Spotify".
+    #[test]
+    fn test_spotify_platform_name() {
+        let http = HttpClient::new(
+            std::time::Duration::from_secs(10),
+            2,
+            std::time::Duration::from_millis(100),
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+        let breaker = CircuitBreaker::new("test", 3, std::time::Duration::from_millis(50));
+        let cache = Cache::new(std::time::Duration::from_secs(60));
+        let ncache = NegativeCache::new(std::time::Duration::from_secs(60));
+        let config = SpotifyConfig::default();
+        let spotify = Spotify::new(http, breaker, cache, ncache, config);
+        assert_eq!(<Spotify as Extractor>::platform_name(&spotify), "Spotify");
     }
 }
