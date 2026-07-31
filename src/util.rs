@@ -149,14 +149,16 @@ pub(crate) static RE_FEAT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\s*(feat\.?|featuring)\s+[-–—·,]*[^-–—·,]+").unwrap());
 pub(crate) static RE_MID_DOT_SEP: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\s*[·•]\s*").unwrap());
-pub(crate) static RE_DASH: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\s*[-–—]\s*").unwrap());
-pub(crate) static RE_APPLE_MUSIC_SUFFIX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\s+(?:on|в|у|na|en|sur|su|auf|no|em|di|de|a)\s+apple\s*music").unwrap());
-pub(crate) static RE_PLATFORM_NAMES: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(?:apple\s*music|spotify|youtube(?:\s*music)?)\b").unwrap());
+pub(crate) static RE_DASH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s*[-–—]\s*").unwrap());
+pub(crate) static RE_APPLE_MUSIC_SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\s+(?:on|в|у|na|en|sur|su|auf|no|em|di|de|a)\s+apple\s*music").unwrap()
+});
+pub(crate) static RE_PLATFORM_NAMES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:apple\s*music|spotify|youtube(?:\s*music)?)\b").unwrap()
+});
 pub(crate) static RE_VEVO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)VEVO$").unwrap());
-pub(crate) static RE_OFFICIAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)Official$").unwrap());
+pub(crate) static RE_OFFICIAL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)Official$").unwrap());
 pub(crate) static RE_CAMEL_CASE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"([a-z])([A-Z])").unwrap());
 
@@ -167,8 +169,9 @@ pub static RE_SPOTIFY_ALBUM: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:^|/)(?:intl-[a-z]{2}/)?album/([A-Za-z0-9]+)").unwrap());
 pub static RE_SPOTIFY_URI: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"spotify:track:([A-Za-z0-9]+)").unwrap());
-pub(crate) static RE_NEXT_DATA: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"<script id="__NEXT_DATA__" type="application/json">(.+?)</script>"#).unwrap());
+pub(crate) static RE_NEXT_DATA: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"<script id="__NEXT_DATA__" type="application/json">(.+?)</script>"#).unwrap()
+});
 
 // Search patterns
 pub static RE_FIRST_URL: LazyLock<Regex> =
@@ -184,8 +187,9 @@ pub fn normalize_query(artist: &str, title: &str) -> String {
         let s = RE_APPLE_MUSIC_SUFFIX.replace_all(&s, "");
         let s = RE_PLATFORM_NAMES.replace_all(&s, "").to_string();
 
-        let fancy = ['\u{00AB}', '\u{00BB}', '\u{201C}', '\u{201D}',
-                     '\u{201E}', '\u{2019}', '\u{2018}'];
+        let fancy = [
+            '\u{00AB}', '\u{00BB}', '\u{201C}', '\u{201D}', '\u{201E}', '\u{2019}', '\u{2018}',
+        ];
         let s = fancy.into_iter().fold(s, |acc, c| acc.replace(c, ""));
 
         let s = s
@@ -220,8 +224,9 @@ pub fn normalize_for_match(s: &str) -> String {
         .replace('&', " and ")
         .replace(['\'', '"'], " ");
 
-    let fancy = ['\u{00AB}', '\u{00BB}', '\u{201C}', '\u{201D}',
-                 '\u{201E}', '\u{2019}', '\u{2018}'];
+    let fancy = [
+        '\u{00AB}', '\u{00BB}', '\u{201C}', '\u{201D}', '\u{201E}', '\u{2019}', '\u{2018}',
+    ];
     let s = fancy.iter().fold(s, |acc, &c| acc.replace(c, ""));
 
     let s = RE_PLATFORM_NAMES.replace_all(&s, "");
@@ -233,8 +238,9 @@ pub fn clean_platform_noise(s: &str) -> String {
     let s = s.replace('\u{00A0}', " ");
     let s = RE_APPLE_MUSIC_SUFFIX.replace_all(&s, "");
     let s = RE_PLATFORM_NAMES.replace_all(&s, "").to_string();
-    let fancy = ['\u{00AB}', '\u{00BB}', '\u{201C}', '\u{201D}',
-                 '\u{201E}', '\u{2019}', '\u{2018}'];
+    let fancy = [
+        '\u{00AB}', '\u{00BB}', '\u{201C}', '\u{201D}', '\u{201E}', '\u{2019}', '\u{2018}',
+    ];
     let s = fancy.into_iter().fold(s, |acc, c| acc.replace(c, ""));
     s.trim().to_string()
 }
@@ -274,8 +280,15 @@ pub fn is_albumish(s: &str) -> bool {
         return false;
     }
     let hints = [
-        "original soundtrack", "soundtrack", "ost", "score",
-        "music from", "season ", " vol.", " volume ", ":",
+        "original soundtrack",
+        "soundtrack",
+        "ost",
+        "score",
+        "music from",
+        "season ",
+        " vol.",
+        " volume ",
+        ":",
     ];
     hints.iter().any(|h| ls.contains(h))
 }
@@ -286,8 +299,11 @@ pub fn looks_like_artist_list(s: &str) -> bool {
     if ls.is_empty() {
         return false;
     }
-    (ls.contains(',') || ls.contains(" & ") || ls.contains(" and ")
-        || ls.contains(" feat") || ls.contains(" featuring "))
+    (ls.contains(',')
+        || ls.contains(" & ")
+        || ls.contains(" and ")
+        || ls.contains(" feat")
+        || ls.contains(" featuring "))
         && !ls.contains(':')
         && !ls.contains('-')
 }
@@ -321,8 +337,7 @@ pub fn calculate_similarity(s1: &str, s2: &str) -> f64 {
 pub fn first_url(s: &str) -> Option<String> {
     RE_FIRST_URL.find(s).map(|m| {
         let url = m.as_str();
-        url.trim_end_matches(".,);!?]}>\"'")
-            .to_string()
+        url.trim_end_matches(".,);!?]}>\"'").to_string()
     })
 }
 
@@ -400,9 +415,8 @@ pub fn md2(s: &str) -> String {
 
     for &c in &chars {
         match c {
-            '_' | '*' | '[' | ']' | '(' | ')' | '~' | '`'
-            | '>' | '#' | '+' | '-' | '=' | '|' | '{' | '}'
-            | '.' | '!' => {
+            '_' | '*' | '[' | ']' | '(' | ')' | '~' | '`' | '>' | '#' | '+' | '-' | '=' | '|'
+            | '{' | '}' | '.' | '!' => {
                 result.push('\\');
                 result.push(c);
             }
@@ -421,7 +435,10 @@ pub async fn resolve_spotify_short_link(short_url: &str) -> Result<String, Strin
 
     let resp = client
         .get(short_url)
-        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        )
         .send()
         .await
         .map_err(|e| format!("failed to fetch short link: {}", e))?;
@@ -432,13 +449,13 @@ pub async fn resolve_spotify_short_link(short_url: &str) -> Result<String, Strin
         return Ok(clean.to_string());
     }
 
-    let body = resp.text().await.map_err(|e| format!("failed to read body: {}", e))?;
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("failed to read body: {}", e))?;
     let re = Regex::new(r"open\.spotify\.com/track/([A-Za-z0-9]+)").unwrap();
     if let Some(caps) = re.captures(&body) {
-        return Ok(format!(
-            "https://open.spotify.com/track/{}",
-            &caps[1]
-        ));
+        return Ok(format!("https://open.spotify.com/track/{}", &caps[1]));
     }
 
     Err("could not extract Spotify URL from short link".to_string())
@@ -472,7 +489,10 @@ mod tests {
     fn test_normalize_for_match() {
         assert_eq!(normalize_for_match("Bad Guy"), "bad guy");
         assert_eq!(normalize_for_match("Love-Story"), "love story");
-        assert_eq!(normalize_for_match("Don't Stop Me Now!"), "don t stop me now");
+        assert_eq!(
+            normalize_for_match("Don't Stop Me Now!"),
+            "don t stop me now"
+        );
         assert_eq!(normalize_for_match("Song (Remix)"), "song");
         assert_eq!(normalize_for_match("You & Me"), "you and me");
     }
@@ -578,19 +598,31 @@ mod tests {
         assert!(cfg.validate().is_ok());
 
         // Zero max_concurrent_fetches
-        let bad = Config { max_concurrent_fetches: 0, ..cfg.clone() };
+        let bad = Config {
+            max_concurrent_fetches: 0,
+            ..cfg.clone()
+        };
         assert!(bad.validate().is_err());
 
         // Too-short request_timeout
-        let bad = Config { request_timeout: Duration::from_millis(500), ..cfg.clone() };
+        let bad = Config {
+            request_timeout: Duration::from_millis(500),
+            ..cfg.clone()
+        };
         assert!(bad.validate().is_err());
 
         // Zero circuit_breaker_max_fails
-        let bad = Config { circuit_breaker_max_fails: 0, ..cfg.clone() };
+        let bad = Config {
+            circuit_breaker_max_fails: 0,
+            ..cfg.clone()
+        };
         assert!(bad.validate().is_err());
 
         // Out-of-range fuzzy_match_threshold
-        let bad = Config { fuzzy_match_threshold: 1.5, ..cfg.clone() };
+        let bad = Config {
+            fuzzy_match_threshold: 1.5,
+            ..cfg.clone()
+        };
         assert!(bad.validate().is_err());
     }
 
@@ -607,10 +639,8 @@ mod tests {
         // og:description hint identifies artist is on the left => reversal
         // og:title = "The Weeknd — Blinding Lights" with description "The Weeknd · Song · 2019"
         // The mid-dot split of desc gives "The Weeknd" as hint_artist, matching left => Artist — Title
-        let (t, a) = split_from_og_title(
-            "The Weeknd — Blinding Lights",
-            "The Weeknd · Song · 2019",
-        );
+        let (t, a) =
+            split_from_og_title("The Weeknd — Blinding Lights", "The Weeknd · Song · 2019");
         assert_eq!(t, "Blinding Lights");
         assert_eq!(a, "The Weeknd");
     }

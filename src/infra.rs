@@ -1,5 +1,5 @@
-use std::time::{Duration, Instant};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 // ============================================================================
 // SIMPLE IN-MEMORY CACHE
@@ -115,7 +115,11 @@ impl CircuitBreaker {
                     if let Some(opened_at) = inner.opened_at {
                         if opened_at.elapsed() >= self.timeout {
                             inner.state = CircuitState::HalfOpen;
-                            tracing::info!("circuit breaker {} HALF-OPEN after {:?}", self.name, opened_at.elapsed());
+                            tracing::info!(
+                                "circuit breaker {} HALF-OPEN after {:?}",
+                                self.name,
+                                opened_at.elapsed()
+                            );
                             true
                         } else {
                             false
@@ -149,7 +153,11 @@ impl CircuitBreaker {
                 if inner.failures >= self.max_fails {
                     inner.state = CircuitState::Open;
                     inner.opened_at = Some(Instant::now());
-                    tracing::warn!("circuit breaker {} OPEN after {} failures", self.name, inner.failures);
+                    tracing::warn!(
+                        "circuit breaker {} OPEN after {} failures",
+                        self.name,
+                        inner.failures
+                    );
                 }
                 Err(format!("circuit breaker {} error: {}", self.name, e))
             }
@@ -168,7 +176,6 @@ impl CircuitBreaker {
 // ============================================================================
 
 pub use tokio::sync::Semaphore as TokioSemaphore;
-
 
 // ============================================================================
 // HTTP CLIENT
@@ -238,10 +245,10 @@ impl HttpClient {
 
             if _attempt < self.retry_attempts - 1 {
                 let delay = self.retry_min_delay
-                    + Duration::from_millis(
-                        fastrand::u64(0..self.retry_max_delay.as_millis() as u64
-                            - self.retry_min_delay.as_millis() as u64),
-                    );
+                    + Duration::from_millis(fastrand::u64(
+                        0..self.retry_max_delay.as_millis() as u64
+                            - self.retry_min_delay.as_millis() as u64,
+                    ));
                 tokio::time::sleep(delay).await;
             }
         }
@@ -254,6 +261,8 @@ impl HttpClient {
 
     pub async fn fetch_text(&self, url: &str) -> Result<String, String> {
         let resp = self.fetch(url).await?;
-        resp.text().await.map_err(|e| format!("failed to read body: {e}"))
+        resp.text()
+            .await
+            .map_err(|e| format!("failed to read body: {e}"))
     }
 }

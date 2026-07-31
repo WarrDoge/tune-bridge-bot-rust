@@ -1,6 +1,6 @@
 use crate::infra::TokioSemaphore;
-use crate::platform::{Platform};
-use crate::util::{first_url, resolve_spotify_short_link, SongInfo, MusicLinks};
+use crate::platform::Platform;
+use crate::util::{first_url, resolve_spotify_short_link, MusicLinks, SongInfo};
 use url::Url;
 
 /// Coordinates search across multiple music platforms
@@ -29,10 +29,17 @@ impl Orchestrator {
             return url_str.to_string();
         }
         // youtu.be - extract video ID
-        if let Some(id) = url_str.strip_prefix("https://youtu.be/")
+        if let Some(id) = url_str
+            .strip_prefix("https://youtu.be/")
             .or_else(|| url_str.strip_prefix("http://youtu.be/"))
         {
-            let id = id.split('?').next().unwrap_or(id).split('&').next().unwrap_or(id);
+            let id = id
+                .split('?')
+                .next()
+                .unwrap_or(id)
+                .split('&')
+                .next()
+                .unwrap_or(id);
             return format!("https://music.youtube.com/watch?v={}", id);
         }
         // youtube.com - extract or reuse v parameter
@@ -57,8 +64,13 @@ impl Orchestrator {
         let host = parsed.host_str().unwrap_or("").to_lowercase();
 
         // Handle Spotify short links
-        if host == "spotify.link" || host.ends_with(".spotify.link") || host == "spotify.app.link" || host.ends_with(".spotify.app.link") {
-            let resolved = resolve_spotify_short_link(&url_str).await
+        if host == "spotify.link"
+            || host.ends_with(".spotify.link")
+            || host == "spotify.app.link"
+            || host.ends_with(".spotify.app.link")
+        {
+            let resolved = resolve_spotify_short_link(&url_str)
+                .await
                 .map_err(|e| format!("failed to resolve Spotify short link: {}", e))?;
             let info = self.spotify.extract_song_info(&resolved).await?;
             return Ok(Some(info));
@@ -72,7 +84,11 @@ impl Orchestrator {
             let info = self.youtube.extract_song_info(&url_str).await?;
             return Ok(Some(info));
         }
-        if host == "youtube.com" || host == "m.youtube.com" || host == "www.youtube.com" || host == "youtu.be" {
+        if host == "youtube.com"
+            || host == "m.youtube.com"
+            || host == "www.youtube.com"
+            || host == "youtu.be"
+        {
             let music_url = Self::to_youtube_music_url(&url_str);
             let info = self.youtube.extract_song_info(&music_url).await?;
             return Ok(Some(info));
@@ -86,7 +102,11 @@ impl Orchestrator {
     }
 
     /// Search for the song on all platforms concurrently (held under fetch sem).
-    pub async fn find_on_all_platforms(&self, info: &SongInfo, fetch_sem: &TokioSemaphore) -> MusicLinks {
+    pub async fn find_on_all_platforms(
+        &self,
+        info: &SongInfo,
+        fetch_sem: &TokioSemaphore,
+    ) -> MusicLinks {
         let _fetch_permit = match fetch_sem.acquire().await {
             Ok(p) => p,
             Err(_) => return MusicLinks::default(),
@@ -173,10 +193,7 @@ mod tests {
     #[test]
     fn test_to_youtube_music_url_already_music() {
         let url = "https://music.youtube.com/watch?v=dQw4w9WgXcQ";
-        assert_eq!(
-            Orchestrator::to_youtube_music_url(url),
-            url.to_string()
-        );
+        assert_eq!(Orchestrator::to_youtube_music_url(url), url.to_string());
     }
 
     #[test]
@@ -191,9 +208,6 @@ mod tests {
     #[test]
     fn test_to_youtube_music_url_not_youtube() {
         let url = "https://example.com/video";
-        assert_eq!(
-            Orchestrator::to_youtube_music_url(url),
-            url.to_string()
-        );
+        assert_eq!(Orchestrator::to_youtube_music_url(url), url.to_string());
     }
 }
